@@ -341,7 +341,6 @@ export function ProcessingTab({
   setParams,
   compare,
   setCompare,
-  match,
   section,
   onSectionChange,
 }: {
@@ -350,11 +349,6 @@ export function ProcessingTab({
   /** A/B: true = monitoring the unprocessed source (chain bypassed). */
   compare: boolean;
   setCompare: (v: boolean) => void;
-  /**
-   * Reference match: live level-matched A/B readout (original / processed /
-   * applied trim), or a silent flag while the source meters nothing.
-   */
-  match: { orig: number; proc: number; trim: number; silent: boolean } | null;
   /** Active DSP section — controlled by the console shell (deep-linkable). */
   section: DspSection;
   onSectionChange: (s: DspSection) => void;
@@ -426,6 +420,115 @@ export function ProcessingTab({
   const preUs = Math.round(params.limiter.attackMs * 1000);
   const preStandard = preUs === 1000 ? "uk" : preUs === 500 ? "us" : "custom";
 
+  /**
+   * Per-module bypass for the section on screen. Each switch writes the
+   * module's own `on` flag, so parameters stay exactly as set while the stage
+   * sits out of circuit — and the master PROCESSED/SOURCE state is a
+   * different control entirely.
+   */
+  const psy = params.psy;
+  const lim = params.advanced.limiter;
+  const setLimiter = (patch: Partial<typeof params.limiter>) =>
+    setParams((p) => ({ ...p, limiter: { ...p.limiter, ...patch } }));
+  const setAdvancedLimiter = (patch: Partial<typeof lim>) =>
+    setParams((p) => ({
+      ...p,
+      advanced: { ...p.advanced, limiter: { ...p.advanced.limiter, ...patch } },
+    }));
+  const setBass = (on: boolean) =>
+    setParams((p) => ({
+      ...p,
+      psy: { ...p.psy, bassSynth: { ...p.psy.bassSynth, on } },
+    }));
+
+  const switchesBySection: Record<
+    string,
+    { label: string; hint: string; on: boolean; set: (v: boolean) => void }[]
+  > = {
+    preamp: [
+      {
+        label: "Preamp",
+        hint: "input trim + calibration offset",
+        on: params.preampOn !== false,
+        set: (v) => setParams((p) => ({ ...p, preampOn: v })),
+      },
+    ],
+    agc: [
+      {
+        label: "AGC",
+        hint: "program leveller",
+        on: params.agc.on,
+        set: (v) => setParams((p) => ({ ...p, agc: { ...p.agc, on: v } })),
+      },
+    ],
+    eq: [
+      {
+        label: "EQ",
+        hint: "6-band equaliser",
+        on: params.eq.on,
+        set: (v) => setParams((p) => ({ ...p, eq: { ...p.eq, on: v } })),
+      },
+    ],
+    stereo: [
+      {
+        label: "Stereo",
+        hint: "width + bass mono",
+        on: params.stereo.on !== false,
+        set: (v) => setParams((p) => ({ ...p, stereo: { ...p.stereo, on: v } })),
+      },
+    ],
+    multiband: [
+      {
+        label: "Multiband",
+        hint: "6-band compressor",
+        on: params.multiband.on,
+        set: (v) =>
+          setParams((p) => ({ ...p, multiband: { ...p.multiband, on: v } })),
+      },
+      {
+        label: "Bass",
+        hint: "harmonic bass synthesiser",
+        on: psy.bassSynth.on,
+        set: setBass,
+      },
+    ],
+    limiter: [
+      {
+        label: "Limiter",
+        hint: "peak + program limiting",
+        on: params.limiter.on,
+        set: (v) => setLimiter({ on: v }),
+      },
+      {
+        label: "Clipper",
+        hint: "soft clip ahead of the limiter",
+        on: clip.on,
+        set: (v) => patchClipper({ on: v }),
+      },
+      {
+        label: "True-peak",
+        hint: "composite ceiling guard",
+        on: params.limiter.truePeakOn !== false,
+        set: (v) => setLimiter({ truePeakOn: v }),
+      },
+    ],
+    output: [
+      {
+        label: "Pre-emphasis",
+        hint: "HF pre-emphasis correction",
+        on: lim.preEmph.on,
+        set: (v) => setAdvancedLimiter({ preEmph: { ...lim.preEmph, on: v } }),
+      },
+      {
+        label: "Output conditioning",
+        hint: "delivery trim + codec pre-shape",
+        on: params.outputCondOn !== false,
+        set: (v) => setParams((p) => ({ ...p, outputCondOn: v })),
+      },
+    ],
+  };
+  const moduleSwitches = switchesBySection[section] ?? [];
+
   return (
     <div className="flex flex-col gap-4">
       {/* ── DSP sub-navigation ── */}
@@ -467,24 +570,45 @@ export function ProcessingTab({
           ))}
         </div>
         <span className="ml-auto flex items-center gap-2 pl-3">
+          <span
+            className="text-readout hidden text-[9px] text-panel-mut sm:inline"
+            title="Measured path levels: program source before the chain and the processed output before the bypass mix"
+          >
+            SRC {(snap?.sourcePeakL ?? -120) <= -99 ? "−∞" : (snap?.sourcePeakL ?? -120).toFixed(1)} · PROC{" "}
+            {(snap?.procPeakL ?? -120) <= -99 ? "−∞" : (snap?.procPeakL ?? -120).toFixed(1)} dBFS
+          </span>
+          {moduleSwitches.map((m) => (
+            <button
+              key={m.label}
+              type="button"
+              aria-pressed={m.on}
+              aria-label={`${m.label} module bypass`}
+              title={`${m.label} — ${m.on ? "enabled" : "bypassed"}. ${m.hint}; settings are kept while bypassed.`}
+              onClick={() => m.set(!m.on)}
+              className={cn(
+                "flex items-center gap-1.5 rounded border px-2 py-1 text-[8px] font-bold tracking-[0.12em] uppercase transition-colors",
+                m.on
+                  ? "border-signal/45 bg-signal/10 text-signal"
+                  : "border-border/60 bg-transparent text-rack-mut line-through hover:bg-white/5",
+              )}
+            >
+              <span
+                className={cn("size-1.5 rounded-full", m.on ? "bg-signal" : "bg-rack-mut/60")}
+                aria-hidden
+              />
+              {m.label}
+            </button>
+          ))}
           {compare && (
-            <span className="rounded border border-amber-led/45 bg-amber-led/10 px-2 py-1 text-[8px] font-bold tracking-[0.16em] text-amber-led uppercase">
-              {match?.silent
-                ? "Source · silent — match held"
-                : "Source · chain bypassed · guard armed"}
-            </span>
-          )}
-          {compare && match && !match.silent && (
             <span
-              className="rounded border border-emerald-400/40 bg-emerald-400/10 px-2 py-1 text-[8px] font-bold tracking-[0.16em] text-emerald-300 uppercase"
-              title={`Bypassed source trimmed ${match.trim >= 0 ? "+" : ""}${match.trim.toFixed(1)} dB to the processed loudness — the A/B compares tone, not level`}>
-              Matched {match.trim >= 0 ? "+" : ""}
-              {match.trim.toFixed(1)} dB · SRC {match.orig.toFixed(1)} / PROC{" "}
-              {match.proc.toFixed(1)} LUFS
+              className="rounded border border-amber-led/45 bg-amber-led/10 px-2 py-1 text-[8px] font-bold tracking-[0.16em] text-amber-led uppercase"
+              title="Master DSP bypass: the program source is routed straight to the output ahead of the gate, input trim and calibration — exactly what arrived. The chain keeps running so its state is warm on return."
+            >
+              Source · DSP bypassed · direct route
             </span>
           )}
           <Seg
-            ariaLabel="Processed versus source compare"
+            ariaLabel="Master DSP bypass — processed or source"
             value={compare ? "source" : "processed"}
             options={[
               { value: "processed", label: "Processed" },
@@ -1970,7 +2094,10 @@ export function ProcessingTab({
           </div>
         )}
         {section === "stream" && (
-          <div className="min-w-0 flex-1">
+          /* The transmission deck owns the full row: as a flex sibling it was
+             squeezed to half width by the psychoacoustics card, which broke
+             every instrument in it. Companion stream cards wrap below. */
+          <div className="w-full min-w-0 basis-full">
             <StreamTxPanel params={params} setParams={setParams} />
           </div>
         )}

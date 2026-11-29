@@ -5,6 +5,7 @@ import { HeaderInputMeters } from "@/components/console/HeaderInputMeters";
 import { InputTab } from "@/components/console/InputTab";
 import { MeterBridge } from "@/components/console/MeterBridge";
 import { MonitorReadout } from "@/components/console/MonitorReadout";
+import { TxStatusChip } from "@/components/console/TxStatusChip";
 import { PresetPanel } from "@/components/console/PresetPanel";
 import {
   ProcessingTab,
@@ -48,7 +49,6 @@ import {
   DEFAULT_PARAMS,
   cloneParams,
   coerceParams,
-  sourceParams,
   type ProcessorParams,
 } from "@/lib/audio/params";
 import { sampleLoudness, sampleMpxPower } from "@/lib/audio/compliance";
@@ -237,18 +237,54 @@ const phaseLed = (phase: EnginePhase) =>
           ? "led-hot"
           : "";
 
-function PhaseBadge({ phase }: { phase: EnginePhase }) {
+/**
+ * The one engine status cluster.
+ *
+ * The header used to carry the lifecycle twice — a phase badge beside the
+ * logo and a second health chip on the right — so a degraded chain read
+ * "DEGRADED" twice, with two different uptimes beside it. This is the single
+ * source: phase LED, one measured label (or the alarm condition), and the
+ * uptime, with the health summary as its tooltip.
+ */
+function EngineStatusPill({ phase, hud }: { phase: EnginePhase; hud: Hud }) {
   const meta = PHASE_META[phase];
+  const alarm = hud.powered && (hud.alarm || hud.health.phase === "no-output");
+  const label = !hud.powered
+    ? meta.label
+    : alarm
+      ? "Over limit"
+      : hud.health.label;
+  const led = alarm
+    ? "led-hot"
+    : hud.powered
+      ? phaseLed(hud.health.phase)
+      : meta.led;
   return (
     <span
       className={cn(
-        "flex items-center gap-2 rounded px-2.5 py-1 text-[10px] font-bold tracking-[0.16em] uppercase",
-        meta.chip,
+        "flex h-9 items-center gap-2 rounded-lg border px-2.5 text-[10px] font-bold tracking-[0.14em] whitespace-nowrap uppercase",
+        alarm
+          ? "border-meter-hot/50 bg-meter-hot/10 text-meter-hot"
+          : meta.chip,
       )}
+      title={hud.powered ? hud.health.summary : "Engine stopped"}
       aria-live="polite"
     >
-      <span className={cn("led size-1.5", meta.led)} aria-hidden />
-      {meta.label}
+      <span
+        className={cn(
+          "led size-1.5 shrink-0",
+          led,
+          hud.powered && hud.health.phase === "live" && !alarm && "animate-pulse-live",
+        )}
+        aria-hidden
+      />
+      {alarm && <TriangleAlert className="size-3.5 shrink-0" aria-hidden />}
+      {label}
+      {hud.powered && (
+        <span className="text-readout hidden text-[10px] font-medium tracking-normal text-white/70 md:inline">
+          {formatHms(hud.uptimeMs)}
+        </span>
+      )}
     </span>
   );
 }
@@ -347,21 +383,6 @@ export default function Dashboard() {
   const [activePreset, setActivePreset] = useState("Omnia · General");
   /** A/B compare: true = monitoring the unprocessed source (chain bypassed). */
   const [compare, setCompare] = useState(false);
-  /**
-   * Reference match: the processed loudness stashed at the Source flip plus
-   * the live match readout (original / processed / applied trim). While
-   * comparing, the HUD tick trims the bypassed source to the stashed
-   * processed loudness so the A/B compares tone, not level.
-   */
-  const procRef = useRef<{ lufs: number; tp: number } | null>(null);
-  const matchKeyRef = useRef("");
-  const [match, setMatch] = useState<{
-    orig: number;
-    proc: number;
-    trim: number;
-    silent: boolean;
-  } | null>(null);
-
   // preset baseline (what REVERT restores) + engine power timestamp
   const [baseline, setBaseline] = useState<{ params: ProcessorParams; name: string }>(
     () => ({
@@ -577,27 +598,6 @@ export default function Dashboard() {
         );
       }
 
-      // ── reference match: while monitoring Source, trim the bypassed feed
-      // to the processed loudness stashed at the flip. lufsIn meters the
-      // input pre-chain, so it stays a valid original-loudness reference in
-      // compare mode; on silence the last trim is held, never wound up. ──
-      if (powered && compareRef.current && procRef.current) {
-        const proc = procRef.current;
-        const orig = snap.lufsIn;
-        if (orig > -69 && proc.lufs > -70) {
-          const trim = Math.min(12, Math.max(-12, proc.lufs - orig));
-          engine.setCompareMatchDb(trim);
-          const key = `${orig.toFixed(1)}|${proc.lufs.toFixed(1)}|${trim.toFixed(1)}`;
-          if (key !== matchKeyRef.current) {
-            matchKeyRef.current = key;
-            setMatch({ orig, proc: proc.lufs, trim, silent: false });
-          }
-        } else if (matchKeyRef.current !== "silent") {
-          matchKeyRef.current = "silent";
-          setMatch({ orig: -70, proc: proc.lufs, trim: 0, silent: true });
-        }
-      }
-
       // ── compliance: BS.1770 loudness + BS.412 multiplex power ──
       sampleLoudness({
         powered,
@@ -699,23 +699,12 @@ export default function Dashboard() {
     return () => window.clearInterval(id);
   }, [engine, fireAlarm]);
 
-  // reference-match stash: capture the processed loudness once, on the
-  // false→true flip only (re-stashing mid-compare would capture the source
-  // itself). Powering the chain off mid-compare also releases the trim.
+  // Real routing bypass inside the engine: both feeds stay connected and the
+  // switch is a short gain crossfade. Parameters are never rewritten, so
+  // module settings survive a trip through SOURCE.
   const comparePrevRef = useRef(false);
   useEffect(() => {
-    if (compare && !comparePrevRef.current) {
-      const s = engine.snapshot();
-      procRef.current = s.lufsS > -70 ? { lufs: s.lufsS, tp: s.truePeak } : null;
-      matchKeyRef.current = "";
-      setMatch(null);
-    }
-    if (!compare && comparePrevRef.current) {
-      procRef.current = null;
-      matchKeyRef.current = "";
-      setMatch(null);
-      engine.setCompareMatchDb(0);
-    }
+    engine.setProcessingBypass(compare);
     comparePrevRef.current = compare;
   }, [compare, engine]);
 
@@ -728,10 +717,10 @@ export default function Dashboard() {
     }
   }, [params]);
   useEffect(() => {
-    engine.apply(compare ? sourceParams(params) : params);
+    engine.apply(params);
     // the FM branch taps the program bus — keep the MPX generator in step
     syncFm(params.fm);
-  }, [params, engine, compare]);
+  }, [params, engine]);
 
   const phase: EnginePhase = powerBusy
     ? "starting"
@@ -751,11 +740,7 @@ export default function Dashboard() {
   );
 
   // refs so startEngine stays stable while reading live values
-  const compareRef = useRef(compare);
   const activePresetRef = useRef(activePreset);
-  useEffect(() => {
-    compareRef.current = compare;
-  }, [compare]);
   useEffect(() => {
     activePresetRef.current = activePreset;
   }, [activePreset]);
@@ -798,7 +783,7 @@ export default function Dashboard() {
             );
           }),
         ]);
-        engine.apply(compareRef.current ? sourceParams(paramsRef.current) : paramsRef.current);
+        engine.apply(paramsRef.current);
         syncFm(paramsRef.current.fm);
         poweredAtRef.current = Date.now();
         logSession(
@@ -809,7 +794,7 @@ export default function Dashboard() {
         window.clearTimeout(timeoutHandle);
         if (engine.powered) {
           // partial startup: the graph came up just after the deadline
-          engine.apply(compareRef.current ? sourceParams(paramsRef.current) : paramsRef.current);
+          engine.apply(paramsRef.current);
           poweredAtRef.current = Date.now();
           setEngineError(null);
           logSession("Engine started", "Came up after start timeout");
@@ -834,29 +819,6 @@ export default function Dashboard() {
     },
     [engine, logSession],
   );
-
-  /**
-   * Cold boot: bring the graph up on load so the saved input/output devices
-   * initialise without hunting for Start. Silent on failure (autoplay policy
-   * may hold the context suspended until the first click) — the Start button
-   * path is unchanged, and any gesture resumes the context.
-   */
-  useEffect(() => {
-    // Deferred past first paint so the HUD renders before the graph build.
-    const boot = window.setTimeout(() => {
-      void startEngine();
-    }, 0);
-    const kick = () => {
-      void engine.ctx?.resume();
-    };
-    window.addEventListener("pointerdown", kick);
-    window.addEventListener("keydown", kick);
-    return () => {
-      window.clearTimeout(boot);
-      window.removeEventListener("pointerdown", kick);
-      window.removeEventListener("keydown", kick);
-    };
-  }, [engine, startEngine]);
 
   /** DUMP — cut the on-air delay's worth of programme from every output. */
   const dumpProgramme = useCallback(() => {
@@ -946,14 +908,22 @@ export default function Dashboard() {
       {/* ── engine header ── */}
       <header ref={headerRef} className="engine-plate sticky top-0 z-40">
         <div className="mx-auto flex max-w-[1560px] flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 sm:gap-x-4 sm:gap-y-2 sm:px-4 sm:py-2.5">
-          {/* left: logo + engine phase */}
-          <div className="flex shrink-0 items-center gap-3">
+          {/* status cluster: identity, the one engine state, the uplink state */}
+          <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
             <Brand size={26} />
-            <PhaseBadge phase={phase} />
+            <EngineStatusPill phase={phase} hud={hud} />
+            <TxStatusChip
+              onOpen={() => {
+                setTab("dsp");
+                setDspSection("stream");
+              }}
+            />
           </div>
 
-          {/* center: active preset plate + source → destination */}
-          <div className="order-3 min-w-0 flex-1 basis-full text-center sm:order-none sm:basis-auto">
+          {/* center: active preset plate + source → destination.
+              Phones get the preset from the meter bridge, so the header keeps
+              one row of status and transport instead of three. */}
+          <div className="order-3 hidden min-w-0 flex-1 basis-full overflow-hidden text-center lg:order-none lg:block lg:basis-0">
             <div className="preset-plate mx-auto inline-flex max-w-full flex-col rounded-lg px-3 py-1">
               <p className="hidden text-[8px] font-semibold tracking-[0.2em] text-panel-mut uppercase sm:block">
                 Active preset
@@ -975,39 +945,8 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* right: transport, live indicator, diagnostics, HUD */}
-          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-            {hud.powered && (
-              <span
-                className={cn(
-                  "flex items-center gap-1.5 rounded border px-2 py-1.5 text-[9px] font-bold tracking-[0.16em] uppercase",
-                  hud.alarm || hud.health.phase === "no-output"
-                    ? "border-meter-hot/50 bg-meter-hot/10 text-meter-hot"
-                    : hud.health.phase === "live"
-                      ? "border-meter-ok/45 bg-meter-ok/10 text-meter-ok"
-                      : "border-meter-warn/50 bg-meter-warn/10 text-meter-warn",
-                )}
-                title={hud.health.summary}
-                aria-live="polite"
-              >
-                <span
-                  className={cn(
-                    "led size-1.5",
-                    hud.alarm ? "led-hot" : phaseLed(hud.health.phase),
-                    hud.health.phase === "live" && "animate-pulse-live",
-                  )}
-                  aria-hidden
-                />
-                {(hud.alarm || hud.health.phase === "no-output") && (
-                  <TriangleAlert className="size-3.5" aria-hidden />
-                )}
-                {hud.alarm ? "Over limit" : hud.health.label}
-                <span className="hidden text-readout font-medium sm:inline">
-                  {formatHms(hud.uptimeMs)}
-                </span>
-              </span>
-            )}
-
+          {/* right: transport, diagnostics, HUD */}
+          <div className="ml-auto flex min-w-0 items-center justify-end gap-1.5 sm:gap-2">
             {hud.powered ? (
               <Button
                 size="sm"
@@ -1097,51 +1036,14 @@ export default function Dashboard() {
               </Button>
             )}
 
-            {/* stereo input: visible from every console page */}
-            <HeaderInputMeters />
-
-            {/* monitor bus: what the speakers are really being fed */}
-            <MonitorReadout />
-
-            {/* CPU · uptime · system — one grouped cluster, values over labels */}
-            <span className="hidden items-center gap-4 rounded-lg border border-rack-line bg-white/[0.02] px-3 py-1.5 lg:flex">
-              <span
-                className="hidden flex-col gap-1 xl:flex"
-                title="Meter pass — main-thread cost of one measurement tick, as a share of a 60 Hz frame. It is not the render thread's load, and it never degrades the engine."
-              >
-                <span className="text-[8px] leading-none font-semibold tracking-[0.16em] text-rack-mut uppercase">
-                  Meter
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="block h-1.5 w-12 overflow-hidden rounded-full bg-input">
-                    <span
-                      className="block h-full rounded-full bg-signal transition-[width] duration-500"
-                      style={{ width: `${hud.cpu ?? 0}%` }}
-                    />
-                  </span>
-                  <span className="text-readout text-[12px] font-semibold text-white">
-                    {hud.cpu === null ? "––" : String(hud.cpu).padStart(2, "0")}
-                    %
-                  </span>
-                </span>
-              </span>
-              <span className="hidden flex-col gap-1 xl:flex">
-                <span className="text-[8px] leading-none font-semibold tracking-[0.16em] text-rack-mut uppercase">
-                  Uptime
-                </span>
-                <span className="text-readout text-[12px] font-semibold text-white">
-                  {formatHms(hud.uptimeMs)}
-                </span>
-              </span>
-              <span className="flex flex-col gap-1">
-                <span className="text-[8px] leading-none font-semibold tracking-[0.16em] text-rack-mut uppercase">
-                  System
-                </span>
-                <span className="text-readout text-[12px] font-semibold text-white">
-                  {hud.clock}
-                </span>
-              </span>
-            </span>
+            {/* stereo input + monitor bus — wide instrumentation is deferred to
+                xl; the meter bridge directly below carries it on smaller screens */}
+            <div className="hidden xl:flex">
+              <HeaderInputMeters />
+            </div>
+            <div className="hidden xl:flex">
+              <MonitorReadout />
+            </div>
 
             <LogoDropdown />
           </div>
@@ -1221,7 +1123,6 @@ export default function Dashboard() {
                 setParams={setParams}
                 compare={compare}
                 setCompare={setCompare}
-                match={match}
                 section={dspSection}
                 onSectionChange={setDspSection}
               />

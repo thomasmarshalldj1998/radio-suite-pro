@@ -3,6 +3,9 @@
  *
  * Signal flow:
  *   source (mic | generator | file) → 2-channel program bus
+ *     ├─ SOURCE (master bypass) tap: the program bus itself, ahead of the
+ *     │  gate, failover crossfade, input trim and calibration — bypass is
+ *     │  deliberately what came in, not a differently gain-staged feed
  *     → silence gate → failover crossfade → input trim
  *     → flat-top declipper (fixed 4 ms) → restoration → HPF
  *            ─┬─ input meters (L/R)
@@ -282,6 +285,12 @@ export interface MeterSnapshot {
   srcLevelDb: number;
   /** Speech-sense profile engaged (faster AGC/MB envelopes). */
   speechFast: boolean;
+  /** Program source level before the chain (dBFS). */
+  sourcePeakL: number;
+  sourcePeakR: number;
+  /** Chain output level before the master crossfade (dBFS). */
+  procPeakL: number;
+  procPeakR: number;
   /** True while the standby source is feeding the chain (failover active). */
   backupActive: boolean;
   /** Peak limiter actually in circuit — the worklet when it loaded, else native. */
@@ -376,6 +385,10 @@ export const SILENT_SNAPSHOT: MeterSnapshot = {
   clipEvents: 0,
   clipAt: 0,
   srcLevelDb: -120,
+  sourcePeakL: -120,
+  sourcePeakR: -120,
+  procPeakL: -120,
+  procPeakR: -120,
   speechFast: false,
   backupActive: false,
   limiterEngine: "native",
@@ -405,6 +418,40 @@ export const SILENT_SNAPSHOT: MeterSnapshot = {
   },
   delay: { on: false, seconds: 0, live: false, rebuildMs: 0, dumps: 0 },
 };
+
+/**
+ * Direct-path ceiling. SOURCE skips the chain, so the feed carries its own
+ * shaper set to the same output ceiling as the processed path: linear up to a
+ * knee 1.5 dB below the ceiling, then a tanh shoulder that approaches but
+ * never reaches it. Never above −0.1 dBFS even if the ceiling is set to 0.
+ * The curve is rebuilt only when the ceiling moves.
+ */
+/** Master bypass crossfade. Long enough to avoid a click, short enough to feel instant. */
+const BYPASS_FADE_MS = 15;
+const SOURCE_GUARD_KNEE_DB = 1.5;
+function sourceGuardCeilingDb(ceilingDb: number): number {
+  return Math.min(-0.1, ceilingDb);
+}
+function buildSourceCeilingCurve(ceilingDb: number): Float32Array<ArrayBuffer> {
+  const n = 8193;
+  const curve = new Float32Array(n) as Float32Array<ArrayBuffer>;
+  const ceilDb = sourceGuardCeilingDb(ceilingDb);
+  const ceil = dbToGain(ceilDb);
+  const knee = dbToGain(ceilDb - SOURCE_GUARD_KNEE_DB);
+  const shoulder = Math.tanh(2.2);
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 2 - 1;
+    const a = Math.abs(x);
+    if (a <= knee) {
+      curve[i] = x;
+      continue;
+    }
+    const over = (a - knee) / (1 - knee);
+    const soft = knee + ((ceil - knee) * Math.tanh(over * 2.2)) / shoulder;
+    curve[i] = Math.sign(x) * Math.min(ceil, soft);
+  }
+  return curve;
+}
 
 /** One heavy measurement pass every N ms (true peak, loudness, blocks). */
 const HEAVY_BASE_MS = 40;
@@ -515,6 +562,13 @@ export class AudioEngine {
   powered = false;
   sourceKind: SourceKind = "signal";
   signalMode: SignalMode = "pink";
+  /**
+   * Whether the built-in generator was deliberately started. Booting,
+   * switching sources or reloading must never put pink noise on the bus on
+   * its own: a console that is silent until the operator runs audio is the
+   * correct default.
+   */
+  private signalEnabled = false;
   micStatus: MicStatus = "idle";
   micLabel = "";
   /** Physical devices from enumerateDevices — picked in the UI, not default-only. */
@@ -861,7 +915,9 @@ export class AudioEngine {
   private codecLp!: BiquadFilterNode;
   private chTrimL!: GainNode;
   private chTrimR!: GainNode;
-  private safetyGain!: GainNode;
+  /** Watchdog mute on the two delivery buses (monitor and encoder). */
+  private monitorMute!: GainNode;
+  private txMute!: GainNode;
   private safetyMute = false;
   private restHarmKey = "";
   private crestDrive = 0;
@@ -886,7 +942,29 @@ export class AudioEngine {
   private progComp!: DynamicsCompressorNode;
   private outputGain!: GainNode;
   private duckGain!: GainNode;
-  private matchGain!: GainNode;
+  /** Processed side of the master crossfade (1 while processing). */
+  private procGain!: GainNode;
+  /** Soft ceiling on the direct (SOURCE) feed, shared with the TX source tap. */
+  private directGuard!: WaveShaperNode;
+  /** Output ceiling the direct guard is currently built for (dBFS). */
+  private directGuardCeilingDb = NaN;
+  /** Direct source side of the master crossfade (1 while bypassed). */
+  private directGain!: GainNode;
+  private bypassOn = false;
+  /** Stream TX crossfade: processed feed and source feed into one encoder bus. */
+  private streamProc!: GainNode;
+  private streamSrc!: GainNode;
+  private streamDuck!: GainNode;
+  private streamSource: "processed" | "source" = "processed";
+  /** Source/processed path meters (post-input, pre-chain and post-chain). */
+  private srcAnalyserL!: AnalyserNode;
+  private srcAnalyserR!: AnalyserNode;
+  private procAnalyserL!: AnalyserNode;
+  private procAnalyserR!: AnalyserNode;
+  private srcBufL!: Float32Array<ArrayBuffer>;
+  private srcBufR!: Float32Array<ArrayBuffer>;
+  private procBufL!: Float32Array<ArrayBuffer>;
+  private procBufR!: Float32Array<ArrayBuffer>;
   /** v3.0 tilt pair: 0 dB shelves are bit-transparent passthrough. */
   private tiltLo!: BiquadFilterNode;
   private tiltHi!: BiquadFilterNode;
@@ -1155,7 +1233,10 @@ export class AudioEngine {
     // boot must never throw a permission prompt at the operator. Every other
     // source is safe to start directly.
     if (this.sourceKind === "mic") void this.autoInitInput();
-    else this.startSource(this.sourceKind);
+    else if (this.sourceKind === "signal") {
+      // Silence stays silence across a power cycle.
+      if (this.signalEnabled) this.startSignal();
+    } else this.startSource(this.sourceKind);
     this.startMeterLoop();
     this.notify();
   }
@@ -2157,11 +2238,82 @@ export class AudioEngine {
     this.tiltHi.gain.value = 0;
     this.widthDry.connect(this.tiltLo);
     this.tiltLo.connect(this.tiltHi);
-    // safety mute (v3.1 watchdog): a dedicated gain, so a watchdog mute can
-    // never fight the power-on fade or the operator's monitor mute.
-    this.safetyGain = g(1);
-    this.tiltHi.connect(this.safetyGain);
-    this.safetyGain.connect(this.duckGain);
+    // safety mute (v3.1 watchdog): one gain on each delivery bus, so a mute
+    // can never fight the power-on fade, the operator's monitor mute, or a
+    // bypass crossfade upstream of it.
+    this.monitorMute = g(this.safetyMute ? 0 : 1);
+    this.txMute = g(this.safetyMute ? 0 : 1);
+
+    // ── master processing bypass ──
+    // The chain output and the untouched program source are two permanent
+    // feeds into the same master gain. Bypass is a gain crossfade, never a
+    // rewire: filter histories stay warm, the device is never reopened and
+    // any source socket (Stream TX) keeps running underneath.
+    // Build straight into the current routing state: a rebuilt graph while
+    // bypassed must not open both feeds at once.
+    this.procGain = g(this.bypassOn ? 0 : 1);
+    this.directGain = g(this.bypassOn ? 1 : 0);
+    this.tiltHi.connect(this.procGain);
+    this.procGain.connect(this.duckGain);
+
+    // ── source-mode ceiling guard ──
+    // The processed path has the whole chain (limiter + ceiling guard) ahead
+    // of it; the direct path has nothing. A hot input would therefore leave
+    // over 0 dBFS the moment the operator selects SOURCE. This soft ceiling
+    // sits on the direct feed (and its TX tap), linear up to 1.5 dB below the
+    // operator's output ceiling and asymptotic at it: inaudible on normal
+    // programme, impossible to clip the delivery chain with.
+    this.directGuard = ctx.createWaveShaper();
+    this.directGuard.oversample = this.lowLatency ? "2x" : "4x";
+    const srcCeilDb = sourceGuardCeilingDb(this.params?.limiter.ceilingDb ?? -1);
+    this.directGuard.curve = buildSourceCeilingCurve(srcCeilDb);
+    this.directGuardCeilingDb = srcCeilDb;
+    // SOURCE is what arrived: the tap is the program bus, ahead of the gate,
+    // failover crossfade, input trim and calibration. The trim is a
+    // processing choice, so it must not change the bypassed feed (the input
+    // meters still read post-trim — that is the chain's view, not SOURCE's).
+    this.sourceBus.connect(this.directGuard);
+    this.directGuard.connect(this.directGain);
+    this.directGain.connect(this.duckGain);
+
+    // Source-path tap: what the operator's feed actually carries, before the
+    // chain. Bypass mode therefore keeps meaningful meters.
+    const srcSplit = ctx.createChannelSplitter(2);
+    this.sourceBus.connect(srcSplit);
+    this.srcAnalyserL = ctx.createAnalyser();
+    this.srcAnalyserR = ctx.createAnalyser();
+    this.srcAnalyserL.fftSize = 2048;
+    this.srcAnalyserR.fftSize = 2048;
+    srcSplit.connect(this.srcAnalyserL, 0);
+    srcSplit.connect(this.srcAnalyserR, 1);
+    this.srcBufL = new Float32Array(this.srcAnalyserL.fftSize);
+    this.srcBufR = new Float32Array(this.srcAnalyserR.fftSize);
+
+    // Processed-path tap: post-chain, ahead of the bypass mix.
+    const procSplit = ctx.createChannelSplitter(2);
+    this.tiltHi.connect(procSplit);
+    this.procAnalyserL = ctx.createAnalyser();
+    this.procAnalyserR = ctx.createAnalyser();
+    this.procAnalyserL.fftSize = 2048;
+    this.procAnalyserR.fftSize = 2048;
+    procSplit.connect(this.procAnalyserL, 0);
+    procSplit.connect(this.procAnalyserR, 1);
+    this.procBufL = new Float32Array(this.procAnalyserL.fftSize);
+    this.procBufR = new Float32Array(this.procAnalyserR.fftSize);
+
+    // ── Stream TX feed picker ──
+    // The encoder can send processed or raw source audio. Its own gains mean
+    // changing the monitoring bypass never moves the transmission path, and
+    // switching either one never restarts the socket.
+    this.streamProc = g(this.streamSource === "processed" ? 1 : 0);
+    this.streamSrc = g(this.streamSource === "source" ? 1 : 0);
+    this.streamDuck = g(1);
+    this.tiltHi.connect(this.streamProc);
+    // TX's source tap is guarded too: the encoder must not receive a feed
+    // that can exceed full scale just because the monitor is bypassed.
+    this.directGuard.connect(this.streamSrc);
+    this.streamProc.connect(this.streamDuck);
+    this.streamSrc.connect(this.streamDuck);
     this.widthGain = g(1);
     this.widthWet.connect(this.widthGain);
     const wSplit = ctx.createChannelSplitter(2);
@@ -2266,14 +2418,13 @@ export class AudioEngine {
     // Monitoring only: the encoder send taps duckGain upstream, so a check
     // can never leak into the stream.
     this.monitorGain = g(dbToGain(-6));
-    this.matchGain = g(1);
-    this.duckGain.connect(this.matchGain);
+    this.duckGain.connect(this.monitorMute);
     const monSplit = ctx.createChannelSplitter(2);
     const monMerge = ctx.createChannelMerger(2);
     this.monL = g(1);
     this.monR = g(1);
     this.monMono = g(0);
-    this.matchGain.connect(monSplit);
+    this.monitorMute.connect(monSplit);
     monSplit.connect(this.monL, 0);
     monSplit.connect(this.monR, 1);
     this.monL.connect(monMerge, 0, 0);
@@ -2306,13 +2457,14 @@ export class AudioEngine {
     // Taken ahead of the Web/HD trim, so a delivery-bus volume move can never
     // change FM deviation. The MPX worker reads this node.
     this.fmTap = g(1);
-    this.duckGain.connect(this.fmTap);
+    this.monitorMute.connect(this.fmTap);
 
     // ── Web/HD delivery bus (Stereo Tool "Web/HD output") ──
     // Trim → channel matrix → PCM capture tap + MediaStream. Both delivery
     // backends therefore hear the same level and channel format.
     this.webGain = g(dbToGain(this.io.webGainDb));
-    this.duckGain.connect(this.webGain);
+    this.streamDuck.connect(this.txMute);
+    this.txMute.connect(this.webGain);
     this.webMatrix = this.createMatrix(ctx);
     this.setChannelMatrix(this.webMatrix, this.io.webChannels, "io.web.ch");
     this.webGain.connect(this.webMatrix.split);
@@ -2340,14 +2492,14 @@ export class AudioEngine {
     this.outAnalyserR = ctx.createAnalyser();
     this.outAnalyserL.fftSize = 4096;
     this.outAnalyserR.fftSize = 4096;
-    this.duckGain.connect(outSplit);
+    this.monitorMute.connect(outSplit);
     outSplit.connect(this.outAnalyserL, 0);
     outSplit.connect(this.outAnalyserR, 1);
 
     this.postSpec = ctx.createAnalyser();
     this.postSpec.fftSize = 2048;
     this.postSpec.smoothingTimeConstant = 0.82;
-    this.duckGain.connect(this.postSpec);
+    this.monitorMute.connect(this.postSpec);
 
     // K-weighting (ITU-R BS.1770-4): high shelf + RLB high-pass
     const ksShelf = ctx.createBiquadFilter();
@@ -2363,7 +2515,7 @@ export class AudioEngine {
     this.ksAnalyserR = ctx.createAnalyser();
     this.ksAnalyserL.fftSize = 2048;
     this.ksAnalyserR.fftSize = 2048;
-    this.duckGain.connect(ksShelf);
+    this.monitorMute.connect(ksShelf);
     ksShelf.connect(ksHp);
     ksHp.connect(ksSplit);
     ksSplit.connect(this.ksAnalyserL, 0);
@@ -2428,11 +2580,14 @@ export class AudioEngine {
     const adv: AdvancedParams = params.advanced ?? DEFAULT_ADVANCED;
     // input calibration offset is a trim memory, applied with the input gain
     const calibration = adv.restoration.calibration;
-    set(
-      "input",
-      this.inputGain.gain,
-      dbToGain(params.inputGainDb + (calibration.on ? calibration.offsetDb : 0)),
-    );
+    // Preamp bypass: the trim and calibration offset are retained in the
+    // preset but taken out of circuit (unity), so A/B-ing the input stage is
+    // a parameter write, not a graph rebuild.
+    const preampDb =
+      params.preampOn === false
+        ? 0
+        : params.inputGainDb + (calibration.on ? calibration.offsetDb : 0);
+    set("input", this.inputGain.gain, dbToGain(preampDb));
 
     // ── on-air broadcast delay ──
     this.applyAirDelay(params.delay);
@@ -2747,7 +2902,9 @@ export class AudioEngine {
     setHz(
       "codec.lp",
       this.codecLp.frequency,
-      codecLowpassHz(adv.limiter.codec, this.streamBitrateKbps),
+      params.outputCondOn === false
+        ? safeFilterHz(22000, ctx.sampleRate)
+        : codecLowpassHz(adv.limiter.codec, this.streamBitrateKbps),
       0.05,
     );
 
@@ -2761,7 +2918,20 @@ export class AudioEngine {
     if (params.limiter.ceilingDb !== this.guardCeilingDb) {
       this.rebuildGuardCurve(params.limiter.ceilingDb);
     }
-    this.crossfade("guard", this.guardWet, this.guardDry, params.limiter.on);
+    // The composite true-peak guard is its own module: it can sit out while
+    // the limiter stays in circuit, and vice versa.
+    this.crossfade(
+      "guard",
+      this.guardWet,
+      this.guardDry,
+      params.limiter.on && params.limiter.truePeakOn !== false,
+    );
+    // The direct feed must respect the same ceiling as the chain it replaces.
+    const srcCeilDb = sourceGuardCeilingDb(params.limiter.ceilingDb);
+    if (srcCeilDb !== this.directGuardCeilingDb) {
+      this.directGuardCeilingDb = srcCeilDb;
+      this.directGuard.curve = buildSourceCeilingCurve(srcCeilDb);
+    }
 
     // harmonic exciter
     setHz("ex.f1", this.exBp1?.frequency, params.exciter.freqHz);
@@ -2782,8 +2952,9 @@ export class AudioEngine {
 
     // stereo width: engage the M/S matrix only away from unity so the dry
     // path (exact for mono sources) stays in circuit at width = 1
-    const widen = Math.abs(params.stereo.width - 1) > 0.01;
-    set("width.gain", this.widthGain?.gain, params.stereo.width);
+    const stereoOn = params.stereo.on !== false;
+    const widen = stereoOn && Math.abs(params.stereo.width - 1) > 0.01;
+    set("width.gain", this.widthGain?.gain, stereoOn ? params.stereo.width : 1);
     this.crossfade("width", this.widthWet, this.widthDry, widen);
 
     // per-band side width (psy.cohWidth): bass to mono, air wider. Widening is
@@ -2805,19 +2976,26 @@ export class AudioEngine {
     setHz("ms.hpf", this.sideHpf?.frequency, Math.min(1000, Math.max(20, ms.sideHpfHz)));
     this.crossfade("ms.hpf", this.sideHpfWet, this.sideHpfDry, ms.on);
     // low-end mono: 0 = off, otherwise fold side-bass below the crossover
-    const lm = Math.min(500, Math.max(0, params.stereo.lowMonoHz ?? 120));
+    const lm = stereoOn
+      ? Math.min(500, Math.max(0, params.stereo.lowMonoHz ?? 120))
+      : 0;
     setHz("side.lp", this.sideLp?.frequency, Math.max(40, lm || 120), 0.01);
     this.crossfade("side", this.sideWet, this.sideDry, lm > 0);
 
+    // Output conditioning: delivery trim + monitor dim. Bypassed, the stage
+    // is unity and the stored trim/dim values stay in the preset.
     set(
       "output",
       this.outputGain.gain,
-      dbToGain(params.outputGainDb + dimDb(adv.limiter.output)),
+      params.outputCondOn === false
+        ? 1
+        : dbToGain(params.outputGainDb + dimDb(adv.limiter.output)),
     );
     this.applyMonitorGain();
 
     // safety mute state survives parameter re-application
-    set("safety", this.safetyGain?.gain, this.safetyMute ? 0 : 1, 0.02);
+    set("mute.mon", this.monitorMute?.gain, this.safetyMute ? 0 : 1, 0.02);
+    set("mute.tx", this.txMute?.gain, this.safetyMute ? 0 : 1, 0.02);
     // ── v3.0 psychoacoustic layer ──
     // latency profile: low drops the ceiling guard to 2× oversampling;
     // balanced and max both run the full 4× path (max additionally hosts
@@ -3005,6 +3183,7 @@ export class AudioEngine {
   setLowLatency(low: boolean) {
     this.lowLatency = low;
     if (this.guardShaper) this.guardShaper.oversample = low ? "2x" : "4x";
+    if (this.directGuard) this.directGuard.oversample = low ? "2x" : "4x";
   }
 
   private crossfade(key: string, wet: GainNode, dry: GainNode, on: boolean) {
@@ -3197,8 +3376,14 @@ export class AudioEngine {
   /** Watchdog mute on the delivery bus (monitor and encoder both go quiet). */
   setSafetyMute(on: boolean) {
     this.safetyMute = on;
-    if (this.safetyGain) {
-      this.setNum("safety", this.safetyGain.gain, on ? 0 : 1, 0.02);
+    // Mute the two delivery buses, not individual feeds: SOURCE/PROCESSED
+    // routing and the crossfade stay untouched, so a bypass flip under mute
+    // cannot un-mute the console, and the encoder is muted too.
+    if (this.monitorMute) {
+      this.setNum("mute.mon", this.monitorMute.gain, on ? 0 : 1, 0.02);
+    }
+    if (this.txMute) {
+      this.setNum("mute.tx", this.txMute.gain, on ? 0 : 1, 0.02);
     }
   }
 
@@ -3294,19 +3479,62 @@ export class AudioEngine {
   }
 
   /**
-   * Reference-match trim on the monitor path (Source compare A/B).
-   * Raises/lowers the bypassed source so it plays at the processed chain's
-   * loudness — the ear compares tone, not level. Clamped to ±12 dB and
-   * glided (τ ≈ 0.25 s) so live tracking never clicks. The encoder send taps
-   * duckGain upstream, so the stream/record feed is never touched.
+   * Master processing bypass: processed chain vs direct program source.
+   *
+   * Both feeds are always connected, so this schedules a short gain crossfade
+   * on preallocated gain nodes — nothing is built, destroyed or reopened, the
+   * device and any live source socket stay up, and the DSP keeps running (and
+   * therefore keeps its filter histories) while it is bypassed.
    */
-  setCompareMatchDb(db: number) {
-    if (!this.ctx) return;
-    const clamped = Math.min(12, Math.max(-12, Number.isFinite(db) ? db : 0));
-    const p = this.matchGain.gain;
-    const now = this.ctx.currentTime;
-    p.cancelScheduledValues(now);
-    p.setTargetAtTime(dbToGain(clamped), now, 0.25);
+  setProcessingBypass(on: boolean): void {
+    this.bypassOn = on;
+    const ctx = this.ctx;
+    if (!ctx || !this.graphReady || !this.procGain || !this.directGain) {
+      this.notify();
+      return;
+    }
+    const now = ctx.currentTime;
+    const fadeS = BYPASS_FADE_MS / 1000;
+    const direct = this.directGain.gain;
+    const proc = this.procGain.gain;
+    const curDirect = direct.value;
+    const curProc = proc.value;
+    // Unity on the direct feed: the master bypass must never add gain.
+    const targetDirect = on ? 1 : 0;
+    const targetProc = on ? 0 : 1;
+    direct.cancelScheduledValues(now);
+    proc.cancelScheduledValues(now);
+    direct.setValueAtTime(curDirect, now);
+    proc.setValueAtTime(curProc, now);
+    // Linear amplitude fades: the two feeds are strongly correlated, so an
+    // equal-power law would overshoot through the middle of the transition.
+    direct.linearRampToValueAtTime(targetDirect, now + fadeS);
+    proc.linearRampToValueAtTime(targetProc, now + fadeS);
+    this.notify();
+  }
+
+  getProcessingBypass(): boolean {
+    return this.bypassOn;
+  }
+
+  /**
+   * Pick what Stream TX sends: the processed chain or the raw source. A short
+   * gain fade on permanent feeds — no encoder or socket is touched, and the
+   * local monitor keeps its own master-bypass state.
+   */
+  setStreamSource(source: "processed" | "source"): void {
+    this.streamSource = source;
+    const ctx = this.ctx;
+    if (!ctx || !this.streamProc || !this.streamSrc) {
+      this.notify();
+      return;
+    }
+    this.crossfade("tx", this.streamProc, this.streamSrc, source === "processed");
+    this.notify();
+  }
+
+  getStreamSource(): "processed" | "source" {
+    return this.streamSource;
   }
 
   /** Momentary duck of the program bus (talk-over). */
@@ -3317,6 +3545,12 @@ export class AudioEngine {
     this.duckGain.gain.cancelScheduledValues(now);
     this.duckGain.gain.setTargetAtTime(target, now, 0.01);
     this.duckGain.gain.setTargetAtTime(1, now + 0.45, 0.08);
+    // Talk-over is programme, not monitoring: the encoder feed ducks too.
+    if (this.streamDuck) {
+      this.streamDuck.gain.cancelScheduledValues(now);
+      this.streamDuck.gain.setTargetAtTime(target, now, 0.01);
+      this.streamDuck.gain.setTargetAtTime(1, now + 0.45, 0.08);
+    }
   }
 
   /* ── sources ──────────────────────────────────────────────────────────── */
@@ -3330,8 +3564,15 @@ export class AudioEngine {
     this.sourceKind = kind;
     this.saveDevicePrefs();
     this.notify();
-    if (!this.ctx) return; // powerOn starts the source
+    // Picking a source is the audio-setup step: the graph comes up with it,
+    // so there is no separate Start press before it can be heard.
+    if (!this.ctx) {
+      await this.powerOn();
+      if (kind === "mic" && this.micStatus !== "on") await this.armMic();
+      return;
+    }
     this.activate(kind);
+    if (kind === "mic" && this.micStatus !== "on") await this.armMic();
   }
 
   private activate(kind: SourceKind) {
@@ -3369,13 +3610,14 @@ export class AudioEngine {
     if (kind !== "mic") this.releaseMic();
     if (kind !== "signal") this.stopSignal();
     if (kind !== "file") this.pauseFile();
-    if (kind === "signal") this.startSignal();
+    if (kind === "signal" && this.signalEnabled) this.startSignal();
     if (kind === "mic") void this.openMic();
     if (kind === "file" && this.fileBuffer) this.startFile();
   }
 
   private startSignal() {
     if (!this.ctx) return;
+    this.signalEnabled = true;
     this.stopSignal();
     const ctx = this.ctx;
     const gain = ctx.createGain();
@@ -3458,9 +3700,11 @@ export class AudioEngine {
 
   async setSignalMode(mode: SignalMode) {
     this.signalMode = mode;
+    // Choosing a tone or pink noise is an explicit "run the generator".
+    this.signalEnabled = true;
     // Only rebuild a generator that is actually on the bus. While a source
     // switch is fading, the pending startSource() will use the new mode.
-    if (this.ctx && this.sourceKind === "signal" && this.generatorOn) {
+    if (this.ctx && this.sourceKind === "signal") {
       this.startSignal();
     }
     this.notify();
@@ -3468,6 +3712,7 @@ export class AudioEngine {
 
   /** Silence the built-in program stream (test generator) without leaving it. */
   stopSignalSource() {
+    this.signalEnabled = false;
     this.stopSignal();
     this.notify();
   }
@@ -4286,7 +4531,13 @@ export class AudioEngine {
     this.inputDeviceId = id;
     this.saveDevicePrefs();
     this.notify();
-    if (this.sourceKind !== "mic" || !this.ctx) return;
+    // Device selection is audio setup: bring the chain up so the choice is
+    // audible immediately, without a separate Start press.
+    if (!this.ctx) {
+      void this.powerOn();
+      return;
+    }
+    if (this.sourceKind !== "mic") return;
     void this.queueDeviceSwap((gen) => this.swapInput(gen));
   }
 
@@ -4802,6 +5053,16 @@ export class AudioEngine {
     const webR = peakDb(this.webBufR);
     const monL = peakDb(this.monBufL);
     const monR = peakDb(this.monBufR);
+    // Source and processed path levels: meaningful in bypass mode and the
+    // evidence that the master crossfade moved real audio.
+    this.srcAnalyserL.getFloatTimeDomainData(this.srcBufL);
+    this.srcAnalyserR.getFloatTimeDomainData(this.srcBufR);
+    this.procAnalyserL.getFloatTimeDomainData(this.procBufL);
+    this.procAnalyserR.getFloatTimeDomainData(this.procBufR);
+    const sourcePeakL = peakDb(this.srcBufL);
+    const sourcePeakR = peakDb(this.srcBufR);
+    const procPeakL = peakDb(this.procBufL);
+    const procPeakR = peakDb(this.procBufR);
     // 1 Hz correlation history for the phase meter.
     if (now - this.lastCorrAt >= 1000) {
       this.lastCorrAt = now;
@@ -5027,6 +5288,10 @@ export class AudioEngine {
       clipEvents: this.clipEvents,
       clipAt: this.clipAt,
       speechFast: this.speechFast,
+      sourcePeakL,
+      sourcePeakR,
+      procPeakL,
+      procPeakR,
       srcLevelDb: this.srcLevelDb,
       backupActive: this.backupActiveFlag,
       limiterEngine:

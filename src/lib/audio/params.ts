@@ -382,6 +382,11 @@ export interface ProcessorParams {
   density: number;
   limiter: {
     on: boolean;
+    /**
+     * Composite true-peak ceiling guard. Optional: absent on old saves =
+     * enabled. Bypassing leaves only the limiter's own stage.
+     */
+    truePeakOn?: boolean;
     ceilingDb: number;
     attackMs: number;
     releaseMs: number;
@@ -423,7 +428,8 @@ export interface ProcessorParams {
    * lowMonoHz folds the side channel to mono below the crossover so
    * sub-bass stays centred (FM / club / phone safe). 0 = off.
    */
-  stereo: { width: number; lowMonoHz: number };
+  /** `on` is optional so presets saved before module bypass still load. */
+  stereo: { width: number; lowMonoHz: number; on?: boolean };
   /**
    * Loudness compliance target. `standard` picks a published target (EBU R128
    * −23, R128 s1 −16, ATSC A/85 −24, Spotify −14, Apple Music −16) and
@@ -459,6 +465,16 @@ export interface ProcessorParams {
    * delayed programme — a dump can never leave the chain out of step.
    */
   delay: { on: boolean; seconds: number };
+  /**
+   * Preamp stage in circuit. Optional: absent on old saves = enabled. While
+   * bypassed the input trim and calibration offset are zeroed but retained.
+   */
+  preampOn?: boolean;
+  /**
+   * Output conditioning (delivery trim + codec pre-shaping) in circuit.
+   * Optional: absent on old saves = enabled.
+   */
+  outputCondOn?: boolean;
   outputGainDb: number;
   monitorDb: number;
   duckDb: number;
@@ -570,6 +586,7 @@ export const DEFAULT_PARAMS: ProcessorParams = {
   density: 5,
   limiter: {
     on: true,
+    truePeakOn: true,
     ceilingDb: -1,
     attackMs: 1.5,
     releaseMs: 100,
@@ -580,7 +597,7 @@ export const DEFAULT_PARAMS: ProcessorParams = {
     truePeakX: 4,
     engine: "worklet",
   },
-  stereo: { width: 1, lowMonoHz: 120 },
+  stereo: { width: 1, lowMonoHz: 120, on: true },
   loudness: { standard: "spotify", customLufs: LUFS_TARGET, customTpDb: TRUE_PEAK_TARGET },
   monitor: { mono: false, invertL: false, invertR: false },
   exciter: { on: false, mix: 3, freqHz: 3200 },
@@ -613,6 +630,8 @@ export const DEFAULT_PARAMS: ProcessorParams = {
     speed: "fast",
   },
   delay: { on: false, seconds: 7 },
+  preampOn: true,
+  outputCondOn: true,
   outputGainDb: 0,
   monitorDb: -6,
   duckDb: 12,
@@ -4265,26 +4284,6 @@ export function chainResponseDb(
     }
   }
   return db;
-}
-
-/**
- * SOURCE — the monitor feed with the processing chain bypassed for instant
- * A/B comparison. Trim, limiter and the 4× ceiling guard stay in circuit
- * (hot sources can't blast the monitor path), phase rotation has no engine
- * bypass and is left untouched.
- */
-export function sourceParams(p: ProcessorParams): ProcessorParams {
-  const src = cloneParams(p);
-  src.hpf = { ...src.hpf, on: false };
-  src.gate = { ...src.gate, on: false };
-  src.eq = { ...src.eq, on: false };
-  src.deq = { ...src.deq, on: false };
-  src.multiband = { ...src.multiband, on: false };
-  src.agc = { ...src.agc, on: false };
-  src.rider = { ...src.rider, on: false };
-  src.exciter = { ...src.exciter, on: false };
-  src.stereo = { ...src.stereo, width: 1 };
-  return src;
 }
 
 /* ── helpers ──────────────────────────────────────────────────────── */

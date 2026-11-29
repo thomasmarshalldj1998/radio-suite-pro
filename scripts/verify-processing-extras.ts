@@ -303,7 +303,8 @@ interface Internals {
   codecLp: FakeNode;
   chTrimL: FakeNode;
   chTrimR: FakeNode;
-  safetyGain: FakeNode;
+  monitorMute: FakeNode;
+  txMute: FakeNode;
 }
 
 const engine = new AudioEngine();
@@ -352,7 +353,10 @@ check(
   internals.chTrimL.gain.value === 1 && internals.chTrimR.gain.value === 1,
   "channel matching is unity by default",
 );
-check(internals.safetyGain.gain.value === 1, "the safety mute is open by default");
+check(
+  internals.monitorMute.gain.value === 1 && internals.txMute.gain.value === 1,
+  "both delivery buses are open by default",
+);
 
 engine.apply(
   withPsy({
