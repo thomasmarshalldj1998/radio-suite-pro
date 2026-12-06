@@ -164,6 +164,8 @@ export function RdsPanel({
     mpx.rdsRt,
     mpx.rdsAf.join(","),
     mpx.rdsPi,
+    mpx.rdsPtyn ?? "",
+    mpx.rdsRtAlt ?? "",
   ].join("\u0000");
   const [draft, setDraft] = useState({
     sig,
@@ -171,6 +173,8 @@ export function RdsPanel({
     rt: mpx.rdsRt,
     af: mpx.rdsAf.join(", "),
     pi: mpx.rdsPi,
+    ptyn: mpx.rdsPtyn ?? "",
+    rtAlt: mpx.rdsRtAlt ?? "",
   });
   if (draft.sig !== sig) {
     setDraft({
@@ -179,6 +183,8 @@ export function RdsPanel({
       rt: mpx.rdsRt,
       af: mpx.rdsAf.join(", "),
       pi: mpx.rdsPi,
+      ptyn: mpx.rdsPtyn ?? "",
+      rtAlt: mpx.rdsRtAlt ?? "",
     });
   }
 
@@ -284,6 +290,119 @@ export function RdsPanel({
             <Val className="text-right">PTY {mpx.rdsPty} (5 bits, block B)</Val>
           </CtrlRow>
 
+          <CtrlRow label="PTY name">
+            <Input
+              value={draft.ptyn}
+              maxLength={8}
+              onChange={(e) =>
+                setDraft((d) => ({ ...d, ptyn: e.target.value.toUpperCase() }))
+              }
+              onBlur={() => setMpx({ rdsPtyn: rdsAscii(draft.ptyn, 8) })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") setMpx({ rdsPtyn: rdsAscii(draft.ptyn, 8) });
+              }}
+              className="text-readout w-40 font-mono tracking-[0.2em] uppercase"
+              aria-label="RDS programme type name, eight characters"
+            />
+            <Val className="text-right">
+              {(mpx.rdsPtyn ?? "").length > 0
+                ? "group 10A · two halves, A/B flagged"
+                : "off — no 10A groups"}
+            </Val>
+          </CtrlRow>
+
+          <CtrlRow label="Music/Speech">
+            <Seg
+              value={mpx.rdsMusic === false ? "speech" : "music"}
+              options={[
+                { value: "music", label: "Music" },
+                { value: "speech", label: "Speech" },
+              ]}
+              onChange={(v) => setMpx({ rdsMusic: v === "music" })}
+              ariaLabel="RDS music or speech flag"
+            />
+            <Val className="text-right">block B, bit 3</Val>
+          </CtrlRow>
+
+          <CtrlRow label="Traffic">
+            <Seg
+              ariaLabel="RDS traffic programme flag"
+              value={mpx.rdsTp ? "tp" : "no"}
+              options={[
+                { value: "no", label: "Not TP" },
+                { value: "tp", label: "TP" },
+              ]}
+              onChange={(v) => setMpx({ rdsTp: v === "tp" })}
+            />
+            <Seg
+              ariaLabel="RDS traffic announcement flag"
+              value={mpx.rdsTa ? "ta" : "idle"}
+              options={[
+                { value: "idle", label: "No bulletin" },
+                { value: "ta", label: "TA now" },
+              ]}
+              onChange={(v) => setMpx({ rdsTa: v === "ta" })}
+            />
+            <Val className="truncate text-right">
+              {mpx.rdsTp
+                ? mpx.rdsTa
+                  ? "TA set — receivers switch back from the linked network"
+                  : "TP set — traffic bulletins carried"
+                : "not a traffic programme"}
+            </Val>
+          </CtrlRow>
+
+          <CtrlRow label="Clock time">
+            <label className="flex items-center gap-2 text-[11px]">
+              <Switch
+                checked={mpx.rdsClock ?? false}
+                onCheckedChange={(v) => setMpx({ rdsClock: v })}
+                className="scale-75"
+                aria-label="Transmit clock time and date in group 4A"
+              />
+              {mpx.rdsClock ? "group 4A, once a minute" : "off"}
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <Input
+                value={String(mpx.rdsClockOffset ?? 0)}
+                onChange={(e) =>
+                  setMpx({
+                    rdsClockOffset: Math.max(
+                      -48,
+                      Math.min(48, Math.round(Number(e.target.value) || 0)),
+                    ),
+                  })
+                }
+                inputMode="numeric"
+                className="text-readout h-7 w-14 text-center font-mono"
+                aria-label="Local time offset in half hours"
+              />
+              <span className="text-muted-foreground text-[10px]">
+                half-hours from UTC
+              </span>
+            </div>
+          </CtrlRow>
+
+          {/* IEC 62106 specifies sin 3φ; quadrature (cos 3φ) keeps the RDS
+              peaks off the pilot and main-channel peaks, lowering total
+              composite deviation for the same RDS level. */}
+          <CtrlRow label="RDS carrier">
+            <Seg
+              ariaLabel="RDS subcarrier phase"
+              value={mpx.rdsQuadrature ? "quad" : "in"}
+              options={[
+                { value: "in", label: "In phase" },
+                { value: "quad", label: "Quadrature" },
+              ]}
+              onChange={(v) => setMpx({ rdsQuadrature: v === "quad" })}
+            />
+            <Val className="truncate text-right">
+              {mpx.rdsQuadrature
+                ? "cos 3φ — lower composite peaks"
+                : "sin 3φ — IEC 62106 phase"}
+            </Val>
+          </CtrlRow>
+
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label className="text-muted-foreground text-[10px] font-semibold tracking-[0.1em] uppercase">
@@ -355,6 +474,46 @@ export function RdsPanel({
                 </label>
               </div>
               <div className="flex items-center justify-between gap-2">
+                <Seg
+                  ariaLabel="RadioText presentation"
+                  value={mpx.rdsRtMode ?? "static"}
+                  options={[
+                    { value: "static", label: "Static" },
+                    { value: "scroll", label: "Scroll" },
+                    { value: "alternate", label: "A/B" },
+                  ]}
+                  onChange={(v) =>
+                    setMpx({
+                      rdsRtMode: v as "static" | "scroll" | "alternate",
+                    })
+                  }
+                />
+                <span className="text-muted-foreground text-[9px]">
+                  {mpx.rdsRtMode === "scroll"
+                    ? "marquee — one character per pass"
+                    : mpx.rdsRtMode === "alternate"
+                      ? "swaps A and B every pass"
+                      : "text sent as typed"}
+                </span>
+              </div>
+              {mpx.rdsRtMode === "alternate" && (
+                <Input
+                  value={draft.rtAlt}
+                  maxLength={64}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, rtAlt: e.target.value }))
+                  }
+                  onBlur={() => setMpx({ rdsRtAlt: rdsAscii(draft.rtAlt) })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter")
+                      setMpx({ rdsRtAlt: rdsAscii(draft.rtAlt) });
+                  }}
+                  placeholder="Second RadioText line (B)"
+                  className="text-readout font-mono"
+                  aria-label="RDS second RadioText line"
+                />
+              )}
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-muted-foreground text-[9px]">
                   {mpx.rdsRtAuto
                     ? "artist + title pushed from station metadata"
@@ -414,7 +573,7 @@ export function RdsPanel({
                     ? `Codes ${afList
                         .map((f) => rdsAfCode(f))
                         .filter((c) => c > 0)
-                        .join(", ")} · receivers step here when the signal drops`
+                        .join(", ")} · the full list cycles across 0A groups`
                     : "No alternatives — the no-AF filler is sent instead"}
               </span>
             </div>

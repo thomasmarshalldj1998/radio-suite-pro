@@ -358,7 +358,7 @@ export const PRESET_A: Params = {
   toneHighDb: 0,
   declipOn: true,
   declipDriveDb: 4,
-  declipThresholdDb: -6,
+  declipThresholdDb: -1.5,
   declipMix: 55,
   agcThresholdDb: -26,
   agcRatio: 3,
@@ -400,7 +400,7 @@ export const PRESET_B: Params = {
   toneLowDb: 1.5,
   toneHighDb: -1,
   declipDriveDb: 7,
-  declipThresholdDb: -9,
+  declipThresholdDb: -1.5,
   declipMix: 70,
   agcThresholdDb: -30,
   agcRatio: 4.5,
@@ -431,7 +431,7 @@ export const PRESET_B: Params = {
 };
 
 const PRESET_LIBRARY: { name: string; note: string; params: Params }[] = [
-  { name: "AES71 Web", note: "-14 LUFS · 4 dB ceiling margin", params: PRESET_A },
+  { name: "AES71 Web", note: "-14 LUFS · -1 dBTP ceiling", params: PRESET_A },
   { name: "Podcast / Voice", note: "-16 LUFS · fast speech profile", params: PRESET_B },
   {
     name: "EBU R128",

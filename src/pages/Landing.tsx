@@ -8,11 +8,12 @@ import {
   ArrowRight,
   AudioLines,
   BookOpenText,
+  Check,
   Gauge,
-  Headphones,
   Mic2,
   RadioTower,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Waves,
@@ -123,54 +124,90 @@ function HeroConsole() {
 
 const FEATURES = [
   {
-    icon: <Waves className="size-5" />,
-    title: "3-band multiband compressor",
-    body: "Linkwitz-Riley crossovers split the program into independent lanes — bass transients never pump the midrange, sibilance never trips the low band.",
-  },
-  {
-    icon: <SlidersHorizontal className="size-5" />,
-    title: "6-band parametric EQ",
-    body: "Shelving ends with peaking mids, ±15 dB per band. Shape voice, music beds and overnight rotation with console-grade faders.",
-  },
-  {
-    icon: <Gauge className="size-5" />,
-    title: "Program AGC that talks back",
-    body: "A wideband leveller with tunable knee, attack and release keeps every source — bed, voice, sweeper — inside a ±2 LU window.",
+    icon: <AudioLines className="size-5" />,
+    title: "Six-band multiband dynamics",
+    body: "Linkwitz-Riley crossovers split the programme into six independent lanes, each with its own threshold, ratio and time constants — bass transients never pump the midrange, sibilance never trips the low band.",
   },
   {
     icon: <Zap className="size-5" />,
-    title: "Brickwall limiter + true peak",
-    body: "Hard-knee 20:1 ceiling with inter-sample peak estimation, so what leaves the processor never clips the listener's DAC.",
+    title: "Three-stage final limiting",
+    body: "A lookahead brickwall on the audio thread, a slow program limiter that does the audible work, and a distortion-controlled clipper — with 8× true-peak metering behind all of it.",
   },
   {
-    icon: <Activity className="size-5" />,
-    title: "EBU R128 loudness metering",
-    body: "K-weighted BS.1770-4 momentary and short-term loudness, dBTP and stereo correlation — metered the way broadcast engineers meter.",
+    icon: <Gauge className="size-5" />,
+    title: "Adaptive composite drive",
+    body: "The MPX clipper only spends headroom when the programme is dense enough for it to read as loudness, backing out on percussive material — 0.5 dB/s, never a pump.",
   },
   {
     icon: <RadioTower className="size-5" />,
-    title: "Opus / AAC stream encoder",
-    body: "The processed bus is encoded live at 64–320 kbps, measured chunk by chunk, ready for your Icecast or Shoutcast source endpoint.",
+    title: "FM exciter with MPX + RDS",
+    body: "A 4× oversampled composite: pilot, DSB-SC stereo, RDS with RT+ and clock-time, SCA, 25/50/75 µs pre-emphasis and multipath protection — all phase-locked to one pilot accumulator.",
+  },
+  {
+    icon: <ShieldCheck className="size-5" />,
+    title: "Compliance built into the chain",
+    body: "EBU R128 / ITU-R BS.1770-4 loudness, ITU-R BS.412 multiplex power over the full 60 s clause, FCC 73.319 subcarrier budgets and a 100 % deviation alarm that tells the truth.",
+  },
+  {
+    icon: <Activity className="size-5" />,
+    title: "Repair before it reaches air",
+    body: "Flat-top declipping, tracked hum notches, spectral noise reduction and a harmonic bass synthesiser restore tired playout files before the dynamics stages ever see them.",
   },
 ];
 
 const CHAIN = [
   { name: "Input", desc: "Mic · generator · files", icon: <Mic2 className="size-4" /> },
-  { name: "HPF", desc: "20–300 Hz rumble cut", icon: <Waves className="size-4" /> },
-  { name: "EQ", desc: "6-band voicing", icon: <SlidersHorizontal className="size-4" /> },
-  { name: "Multiband", desc: "3-band dynamics", icon: <AudioLines className="size-4" /> },
+  { name: "Declip", desc: "Flat-top repair", icon: <Sparkles className="size-4" /> },
+  { name: "HPF · Phase", desc: "Rumble cut · rotator", icon: <Waves className="size-4" /> },
+  { name: "EQ · De-ess", desc: "6-band voicing", icon: <SlidersHorizontal className="size-4" /> },
+  { name: "Multiband", desc: "6-band dynamics", icon: <AudioLines className="size-4" /> },
   { name: "AGC", desc: "Wideband levelling", icon: <Gauge className="size-4" /> },
-  { name: "Limiter", desc: "−1 dBTP ceiling", icon: <Zap className="size-4" /> },
-  { name: "Encoder", desc: "Opus / AAC to Icecast", icon: <RadioTower className="size-4" /> },
+  { name: "Limiter", desc: "3-stage · true peak", icon: <Zap className="size-4" /> },
+  { name: "MPX · RDS", desc: "Composite to exciter", icon: <RadioTower className="size-4" /> },
+  { name: "Encoder", desc: "Opus / AAC to Icecast", icon: <Server className="size-4" /> },
 ];
 
-const STATIONS = [
-  "KXNT Talk 101",
-  "Nova FM",
-  "Pulse Radio",
-  "Midnightwave",
-  "City Sports AM",
-  "Airwave Collective",
+/* Standards the chain is built against — and tested against. */
+const PROOF = [
+  { k: "loudness", v: "ITU-R BS.1770-4" },
+  { k: "multiplex power", v: "ITU-R BS.412" },
+  { k: "RDS", v: "IEC 62106" },
+  { k: "subcarriers", v: "FCC 73.319" },
+  { k: "verification", v: "1,500+ checks" },
+];
+
+/* Figures produced by the verification suite that runs against this build. */
+const MEASURED = [
+  {
+    v: "0.00 dB",
+    l: "Deviation change on pilot and RDS while the multiplex power limiter is taking 12 dB out of the audio",
+  },
+  {
+    v: "−0.30 dBr",
+    l: "BS.412 multiplex power over the full 60 s clause, against a 0 dBr limit, on a deliberately hot composite",
+  },
+  {
+    v: "100 %",
+    l: "Composite peak held at the ceiling under 790 % demand, with every sample finite",
+  },
+  {
+    v: "12 / 12",
+    l: "RDS block syndromes correct through the real 57 kHz DSB-SC biphase path, offsets and CRC included",
+  },
+];
+
+const SPECS: [string, string][] = [
+  ["Audio path", "48 kHz engine · 32-bit float · 128-frame quantum"],
+  ["Composite", "4× oversampling (192 kHz) · pilot / RDS / SCA"],
+  ["Pre-emphasis", "Off · 25 · 50 · 75 µs, linear-phase to 15 kHz"],
+  ["Dynamics", "6-band LR4 · AGC · three-stage limiter"],
+  ["Clipping", "Manual 0–6 dB plus adaptive 0–6 dB composite drive"],
+  ["RDS", "0A / 2A / 3A / 4A / 10A / 11A · RT+ · clock-time · PTYN · AF · TP / TA"],
+  ["Test signals", "Combo MPX · left / right separation · pilot-only"],
+  ["Compliance", "EBU R128 · ITU-R BS.1770-4 · BS.412 · FCC 73.319"],
+  ["Monitoring", "Room EQ · loudness · protection · azimuth alignment"],
+  ["Latency", "Measured end to end, lookahead included"],
+  ["Streaming", "Opus / AAC-LC · 64–320 kbps · Icecast / Shoutcast"],
 ];
 
 export default function Landing() {
@@ -194,6 +231,12 @@ export default function Landing() {
             </a>
             <a href="#metering" className="transition-colors hover:text-foreground">
               Metering
+            </a>
+            <a href="#proof" className="transition-colors hover:text-foreground">
+              Proof
+            </a>
+            <a href="#specs" className="transition-colors hover:text-foreground">
+              Specification
             </a>
             <a href="#encoder" className="transition-colors hover:text-foreground">
               Encoder
@@ -232,18 +275,17 @@ export default function Landing() {
           >
             <span className="inline-flex items-center gap-2 rounded-full border border-signal/25 bg-signal/8 px-3 py-1 text-[11px] font-semibold tracking-[0.14em] text-signal uppercase">
               <Sparkles className="size-3" />
-              Broadcast processor · stream encoder
+              The on-air processor · FM and streaming
             </span>
             <h1 className="mt-5 text-4xl leading-[1.05] font-bold tracking-tight sm:text-5xl lg:text-[3.4rem]">
-              Run your station&apos;s
-              <span className="text-signal"> air chain </span>
-              with broadcast precision.
+              The last processor
+              <span className="text-signal"> before the transmitter.</span>
             </h1>
             <p className="mt-5 max-w-xl text-base leading-7 text-muted-foreground">
-              Signalpath is a full audio processor suite for radio: multiband
-              dynamics, parametric EQ, brickwall limiting and EBU R128 loudness
-              metering — ending in a live Opus/AAC encoder that feeds your
-              Icecast or Shoutcast mount.
+              Signalpath runs a complete major-market air chain — six-band
+              dynamics, three-stage limiting, an adaptive composite clipper, FM
+              MPX with RDS, and EBU R128 compliance — in one console where the
+              meters, the processing and the stream all agree.
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-3">
               <Button size="lg" asChild>
@@ -258,9 +300,9 @@ export default function Landing() {
             </div>
             <dl className="mt-10 grid max-w-lg grid-cols-3 gap-4 border-t border-border/60 pt-6">
               {[
-                { k: "Audio path", v: "48 kHz" },
-                { k: "Dynamics", v: "3-band + AGC" },
-                { k: "Ceiling", v: "−1 dBTP" },
+                { k: "Dynamics", v: "6-band + AGC" },
+                { k: "Composite", v: "4× oversampled" },
+                { k: "Delivery", v: "−23 LUFS · −1 dBTP" },
               ].map((s) => (
                 <div key={s.k}>
                   <dt className="text-[10px] font-semibold tracking-[0.12em] text-muted-foreground uppercase">
@@ -281,18 +323,20 @@ export default function Landing() {
           </motion.div>
         </div>
 
-        {/* stations strip */}
+        {/* proof strip — the standards this chain is built and tested against */}
         <div className="border-y border-border/60 bg-muted/30">
-          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-center gap-x-10 gap-y-3 px-5 py-5">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-center gap-x-8 gap-y-3 px-5 py-5">
             <span className="text-[10px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
-              On air with
+              Built to
             </span>
-            {STATIONS.map((s) => (
-              <span
-                key={s}
-                className="text-sm font-semibold tracking-tight text-foreground/55"
-              >
-                {s}
+            {PROOF.map((p) => (
+              <span key={p.k} className="flex items-baseline gap-1.5 text-sm">
+                <span className="font-semibold tracking-tight text-foreground/75">
+                  {p.v}
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  {p.k}
+                </span>
               </span>
             ))}
           </div>
@@ -345,14 +389,15 @@ export default function Landing() {
         <div className="mx-auto max-w-6xl px-5 py-20">
           <motion.div {...fadeUp} className="max-w-xl">
             <p className="text-[11px] font-semibold tracking-[0.16em] text-signal uppercase">
-              The suite
+              The chain
             </p>
             <h2 className="mt-3 text-3xl font-bold tracking-tight sm:text-4xl">
-              Processional tools, zero rack space
+              A major-market processor, not a plug-in
             </h2>
             <p className="mt-4 text-base leading-7 text-muted-foreground">
-              Built for operators who care about the details — attack times in
-              milliseconds, ceilings in tenths of a dB, loudness in LUFS.
+              Every stage a competitive station needs — and the metering to prove
+              it. Attack times in milliseconds, ceilings in tenths of a dB,
+              loudness in LUFS, deviation in percent.
             </p>
           </motion.div>
 
@@ -604,23 +649,88 @@ export default function Landing() {
         </div>
       </section>
 
-      {/* ── quote ── */}
-      <section className="border-y border-border/60 bg-muted/25">
-        <motion.figure
+      {/* ── measured ── */}
+      <section id="proof" className="scroll-mt-24 border-y border-border/60 bg-muted/25">
+        <div className="mx-auto max-w-6xl px-5 py-20">
+          <motion.div {...fadeUp} className="mx-auto max-w-2xl text-center">
+            <ShieldCheck className="mx-auto size-6 text-signal" />
+            <h2 className="mt-4 text-3xl font-bold tracking-tight sm:text-4xl">
+              Measured, not claimed
+            </h2>
+            <p className="mt-4 text-base leading-7 text-muted-foreground">
+              These figures come from the verification suite that runs against
+              this build: filters, RDS framing, deviation and multiplex power
+              are measured numerically, not asserted in a brochure.
+            </p>
+          </motion.div>
+          <div className="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {MEASURED.map((m, i) => (
+              <motion.div
+                key={m.v}
+                {...fadeUp}
+                transition={{ ...fadeUp.transition, delay: 0.05 * i }}
+                className="card-layer rounded-xl border border-border/70 bg-card p-5"
+              >
+                <p className="text-readout text-2xl font-semibold text-signal">
+                  {m.v}
+                </p>
+                <p className="mt-2 text-xs leading-5 text-muted-foreground">
+                  {m.l}
+                </p>
+              </motion.div>
+            ))}
+          </div>
+          <motion.ul
+            {...fadeUp}
+            className="mx-auto mt-10 grid max-w-3xl gap-2 text-sm text-muted-foreground sm:grid-cols-2"
+          >
+            {[
+              "RDS CRC-10 cross-checked against an independent serial implementation",
+              "RDS groups decoded end to end through the real 57 kHz biphase path",
+              "Composite ceiling held under 790 % demand with every sample finite",
+              "BS.412 limit measured over the true 60 s window, sample-capped",
+            ].map((t) => (
+              <li key={t} className="flex gap-2">
+                <Check className="mt-0.5 size-4 shrink-0 text-meter-ok" />
+                {t}
+              </li>
+            ))}
+          </motion.ul>
+        </div>
+      </section>
+
+      {/* ── specification ── */}
+      <section id="specs" className="mx-auto max-w-6xl scroll-mt-24 px-5 py-20">
+        <motion.div {...fadeUp} className="mx-auto max-w-2xl text-center">
+          <p className="text-[11px] font-semibold tracking-[0.16em] text-signal uppercase">
+            Specification
+          </p>
+          <h2 className="mt-3 text-3xl font-bold tracking-tight sm:text-4xl">
+            The whole chain, on paper
+          </h2>
+          <p className="mt-4 text-base leading-7 text-muted-foreground">
+            One console, one clock, one truth: the processing you audition is
+            the processing that reaches air.
+          </p>
+        </motion.div>
+        <motion.dl
           {...fadeUp}
-          className="mx-auto max-w-3xl px-5 py-16 text-center"
+          className="mt-10 grid gap-x-12 sm:grid-cols-2"
         >
-          <Headphones className="mx-auto size-6 text-signal" />
-          <blockquote className="mt-6 text-xl leading-9 font-medium tracking-tight sm:text-2xl sm:leading-10">
-            “We replaced a shelf of outboard gear with Signalpath. The multiband
-            and the loudness metering alone changed how our morning show sounds
-            — and the encoder just stays locked all day.”
-          </blockquote>
-          <figcaption className="mt-6 text-sm text-muted-foreground">
-            <span className="font-semibold text-foreground">Dana Okafor</span> ·
-            Program Director, Nova FM
-          </figcaption>
-        </motion.figure>
+          {SPECS.map(([k, v]) => (
+            <div
+              key={k}
+              className="flex items-baseline justify-between gap-6 border-b border-border/60 py-3.5"
+            >
+              <dt className="text-[10px] font-semibold tracking-[0.12em] text-muted-foreground uppercase">
+                {k}
+              </dt>
+              <dd className="text-readout text-right text-xs font-medium text-foreground/90">
+                {v}
+              </dd>
+            </div>
+          ))}
+        </motion.dl>
       </section>
 
       {/* ── CTA ── */}
@@ -636,11 +746,12 @@ export default function Landing() {
           <div className="relative">
             <Brand size={38} className="mx-auto" />
             <h2 className="mx-auto mt-6 max-w-2xl text-3xl font-bold tracking-tight text-panel-fg sm:text-4xl">
-              Your air chain, running in the browser
+              Put a major-market chain on air today
             </h2>
             <p className="mx-auto mt-4 max-w-xl text-sm leading-6 text-panel-mut">
-              Start the engine, audition a source, and be on air in minutes —
-              no rack, no installer, no guesswork.
+              Start the engine, audition your own source through the same chain
+              that feeds the transmitter, and hear the difference before a
+              single listener does.
             </p>
             <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
               <Button size="lg" asChild>
@@ -665,7 +776,7 @@ export default function Landing() {
       {/* ── footer ── */}
       <footer className="border-t border-border/60">
         <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-6 px-5 py-10 sm:flex-row">
-          <Brand size={26} tagline="Broadcast precision" />
+          <Brand size={26} tagline="The on-air processor" />
           <nav className="flex flex-wrap items-center justify-center gap-6 text-sm text-muted-foreground">
             <a href="#chain" className="transition-colors hover:text-foreground">
               Signal path
@@ -675,6 +786,12 @@ export default function Landing() {
             </a>
             <a href="#encoder" className="transition-colors hover:text-foreground">
               Encoder
+            </a>
+            <a href="#proof" className="transition-colors hover:text-foreground">
+              Proof
+            </a>
+            <a href="#specs" className="transition-colors hover:text-foreground">
+              Specification
             </a>
             <Link to="/auth?returnTo=/dashboard" className="transition-colors hover:text-foreground">
               Sign in

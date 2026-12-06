@@ -18,8 +18,17 @@
  *  6  mono fold and channel invert keep audio on the monitor
  *  7  the encoder send is independent of the monitor
  *  8  the header readout reports the bus as the node holds it
+ *  9  the latency budget counts every part the monitor feed spends
+ * 10  a preset cannot take over the patch point or the on-air delay
  */
-import { DEFAULT_PARAMS } from "../src/lib/audio/params";
+import { DECLIP_DELAY } from "../src/lib/audio/declip";
+import {
+  DEFAULT_PARAMS,
+  coerceParams,
+  presetSafeParams,
+  withSessionState,
+  type ProcessorParams,
+} from "../src/lib/audio/params";
 
 let passed = 0;
 let failed = 0;
@@ -320,6 +329,10 @@ const streamDest = internal.streamDest as StreamDest;
 
 const close = (a: number, b: number, tol = 1e-3) => Math.abs(a - b) < tol;
 const monitorDb = () => 20 * Math.log10(Math.max(1e-9, bestGain(duck, destination)));
+// The encoder send is picked off the processed bus ahead of the master
+// crossfade (engine: tiltHi → streamProc), so the TX feed is independent of
+// the monitor mute, the bypass crossfade and the power fade by construction.
+const txTap = internal.tiltHi as Node;
 
 /* ── 2 · the route ─────────────────────────────────────────────────────── */
 
@@ -345,9 +358,9 @@ engine.setMonitorMuted(true);
 check(monitor.gain.value === 0, "muting zeroes the monitor stage", monitor.gain.value.toFixed(3));
 check(bestGain(duck, destination) === 0, "so nothing of the programme reaches the speakers");
 check(
-  close(bestGain(duck, streamDest), 1),
+  close(bestGain(txTap, streamDest), 1),
   "the stream feed is untouched by the monitor mute",
-  bestGain(duck, streamDest).toFixed(3),
+  bestGain(txTap, streamDest).toFixed(3),
 );
 engine.setMonitorMuted(false);
 check(monitor.gain.value > 0.4, "un-muting reopens the monitor", monitor.gain.value.toFixed(3));
@@ -373,10 +386,15 @@ check(close(bestGain(duck, destination), Math.pow(10, -6 / 20)), "and the defaul
 /* ── 6 · the encoder send ──────────────────────────────────────────────── */
 
 console.log("\n6 · encoder send");
-check(close(bestGain(duck, streamDest), 1), "the stream destination is fed at unity from the programme bus");
+check(close(bestGain(txTap, streamDest), 1), "the stream destination is fed at unity from the processed bus");
+check(
+  bestGain(duck, streamDest) === 0,
+  "and the master crossfade never gates the TX feed",
+  bestGain(duck, streamDest).toFixed(3),
+);
 check(
   bestGain(source, streamDest) > 0.5,
-  "and the whole chain feeds it, not just the tail",
+  "the whole chain feeds it, not just the tail",
   bestGain(source, streamDest).toFixed(3),
 );
 
@@ -402,6 +420,323 @@ check(mutedRoute.muted, "a muted bus is reported muted");
 check(mutedRoute.gainDb === -Infinity, "and reports no level rather than the parameter's", String(mutedRoute.gainDb));
 engine.setMonitorMuted(false);
 check(close(engine.monitorState.gainDb, -6, 0.05), "un-muting reports the restored level", `${engine.monitorState.gainDb.toFixed(1)} dB`);
+
+/* ── 8 · the stream patch point ────────────────────────────────────────── */
+
+console.log("\n8 · stream patch point");
+engine.setMonitorDb(-6);
+const monTapProgram = internal.monTapProgram as Gain;
+const monTapStream = internal.monTapStream as Gain;
+const streamBus = internal.streamGain as Node;
+check(
+  monTapProgram.gain.value === 1 && monTapStream.gain.value === 0,
+  "the monitor starts on the programme bus",
+  `${monTapProgram.gain.value} / ${monTapStream.gain.value}`,
+);
+check(close(bestGain(streamBus, destination), 0), "and the encoder feed is not auditioned");
+engine.setMonitorSource("stream");
+check(
+  monTapStream.gain.value === 1 && monTapProgram.gain.value === 0,
+  "choosing the stream feed opens its tap and closes the programme tap",
+  `${monTapProgram.gain.value} / ${monTapStream.gain.value}`,
+);
+check(
+  close(bestGain(streamBus, destination), Math.pow(10, -6 / 20)),
+  "the headphones now carry the encoder feed at the monitor level",
+  `${(20 * Math.log10(Math.max(1e-9, bestGain(streamBus, destination)))).toFixed(2)} dB`,
+);
+check(bestGain(duck, destination) === 0, "and the programme bus no longer reaches them");
+check(
+  close(bestGain(streamBus, streamDest), 1),
+  "the delivery bus keeps its own unity feed — the monitor cannot touch the stream",
+  bestGain(streamBus, streamDest).toFixed(3),
+);
+engine.setMonitorSource("program");
+check(
+  close(bestGain(streamBus, destination), 0) &&
+    close(bestGain(duck, destination), Math.pow(10, -6 / 20)),
+  "switching back restores the programme monitor",
+  `${monitorDb().toFixed(2)} dB`,
+);
+
+/* ── 9 · the latency budget ───────────────────────────────────────────── */
+
+console.log("\n9 · monitor latency budget");
+const budget = () => engine.monitorLatencyBudget;
+const idle = budget();
+check(
+  close(idle.bufferMs, 5, 0.01) && close(idle.outputMs, 10, 0.01),
+  "the browser's measured render buffer and output queue are used as-is",
+  `${idle.bufferMs} + ${idle.outputMs} ms`,
+);
+check(
+  close(idle.totalMs, idle.chainMs + idle.bufferMs + idle.outputMs, 0.0001),
+  "the total is the sum of its parts, not a separate guess",
+  `${idle.totalMs} ms`,
+);
+check(
+  idle.declipSamples === 0 && idle.limiterSamples === 0,
+  "this graph has no audio worklets, so the chain itself holds no samples",
+);
+check(
+  idle.quantum === 240,
+  "the quantum is the granted render buffer, not the requested one",
+  `${idle.quantum} fr`,
+);
+check(
+  idle.unreported.length > 0,
+  "and the budget names what the platform cannot report",
+  idle.unreported.join(", "),
+);
+
+// A declipper in circuit spends its fixed delay whether engaged or not.
+internal.declipNode = { port: { postMessage() {} } };
+const withDeclip = budget();
+check(
+  withDeclip.declipSamples === DECLIP_DELAY,
+  "the declipper's fixed delay line is counted from the node",
+  `${withDeclip.declipSamples} samples`,
+);
+check(
+  close(withDeclip.declipMs, (DECLIP_DELAY / ctx.sampleRate) * 1000, 0.001),
+  "converted at the running sample rate",
+  `${withDeclip.declipMs.toFixed(2)} ms`,
+);
+
+internal.workletLimiter = { port: { postMessage() {} } };
+internal.limiterLookaheadSamples = 192;
+const withLookahead = budget();
+check(
+  withLookahead.limiterSamples === 192 && close(withLookahead.limiterMs, 4, 0.001),
+  "the limiter's lookahead is counted from the audible branch",
+  `${withLookahead.limiterSamples} samples · ${withLookahead.limiterMs.toFixed(2)} ms`,
+);
+
+internal.delayEnabled = true;
+internal.delaySeconds = 7;
+const withDelay = budget();
+check(
+  withDelay.airDelayMs === 7000 &&
+    close(
+      withDelay.chainMs,
+      withDelay.declipMs + withDelay.limiterMs + 7000,
+      0.001,
+    ),
+  "an engaged on-air delay is chain latency too",
+  `chain ${withDelay.chainMs.toFixed(1)} ms`,
+);
+
+internal.delayEnabled = false;
+internal.workletLimiter = null;
+internal.limiterLookaheadSamples = 0;
+internal.declipNode = null;
+check(budget().chainMs === 0, "with nothing in circuit the chain is zero, so the rest is device latency");
+
+// The patch point itself must be a gain, never a delay line.
+const seen = new Set<Node>();
+const delays: string[] = [];
+const walk = (node: Node): void => {
+  if (seen.has(node) || node === destination) return;
+  seen.add(node);
+  for (const edge of node.connections) {
+    if ((edge.to as unknown as { delayTime?: unknown }).delayTime) {
+      delays.push(edge.to.kind);
+    }
+    walk(edge.to);
+  }
+};
+walk(monTapProgram);
+check(
+  delays.length === 0,
+  "the monitor patch point adds no delay line between the bus and the speaker",
+  delays.join(", ") || "no delay nodes",
+);
+
+/* ── 10 · preset isolation ────────────────────────────────────────────── */
+
+console.log("\n10 · preset isolation");
+const live: ProcessorParams = {
+  ...DEFAULT_PARAMS,
+  monitor: { ...DEFAULT_PARAMS.monitor, source: "stream" },
+  delay: { on: true, seconds: 7 },
+};
+const factory: ProcessorParams = {
+  ...DEFAULT_PARAMS,
+  monitor: { ...DEFAULT_PARAMS.monitor, source: "program" },
+  delay: { on: false, seconds: 2 },
+};
+const applied = withSessionState(factory, live);
+check(applied.monitor.source === "stream", "loading a preset cannot change what the monitor auditions");
+check(applied.delay.on && applied.delay.seconds === 7, "nor take the on-air delay off air");
+check(
+  presetSafeParams(live).monitor.source === "program",
+  "a saved preset never stores the session's patch point",
+);
+check(
+  withSessionState(coerceParams(presetSafeParams(live)), live).monitor.source ===
+    "stream",
+  "and loading that stored preset back leaves the headphones alone",
+);
+
+/* ── 11 · speaker calibration ─────────────────────────────────────────── */
+
+console.log("\n11 · speaker calibration");
+const gainOf = (node: unknown): number =>
+  ((node as { gain: { value: number } }).gain.value);
+const calLow = internal.monCalLow;
+const calMid = internal.monCalMid;
+const calHigh = internal.monCalHigh;
+const loudLow = internal.monLoudLow;
+const loudHigh = internal.monLoudHigh;
+const protWet = internal.monProtectWet;
+const protDry = internal.monProtectDry;
+const monOut = internal.monOut as Node;
+
+engine.apply({
+  ...DEFAULT_PARAMS,
+  monitorDb: -40,
+  monitor: {
+    ...DEFAULT_PARAMS.monitor,
+    calibration: {
+      on: true,
+      lowDb: 6,
+      midDb: -3,
+      highDb: 4,
+      loudness: true,
+      protect: true,
+    },
+  },
+});
+check(
+  close(gainOf(calLow), 6) && close(gainOf(calMid), -3) && close(gainOf(calHigh), 4),
+  "the room bands land on the monitor path",
+  `${gainOf(calLow)} / ${gainOf(calMid)} / ${gainOf(calHigh)} dB`,
+);
+check(
+  close(gainOf(loudLow), 4) && close(gainOf(loudHigh), 2),
+  "volume loudness lifts the ends as the fader comes down",
+  `+${gainOf(loudLow)} / +${gainOf(loudHigh)} dB at −40 dB`,
+);
+check(
+  close(gainOf(protWet), 1) && close(gainOf(protDry), 0),
+  "the protection ceiling is in circuit when asked",
+);
+check(
+  close(bestGain(streamBus, streamDest), 1),
+  "and none of it reaches the encoder feed",
+  bestGain(streamBus, streamDest).toFixed(4),
+);
+check(
+  bestGain(monOut, destination) > 0.5,
+  "the calibrated bus is what reaches the speaker",
+  bestGain(monOut, destination).toFixed(3),
+);
+
+// Off is a bypass: bands flat and the dry leg only, whatever the knobs say.
+engine.apply({
+  ...DEFAULT_PARAMS,
+  monitorDb: -6,
+  monitor: {
+    ...DEFAULT_PARAMS.monitor,
+    calibration: {
+      on: false,
+      lowDb: 6,
+      midDb: -3,
+      highDb: 4,
+      loudness: true,
+      protect: false,
+    },
+  },
+});
+check(
+  gainOf(calLow) === 0 && gainOf(calMid) === 0 && gainOf(calHigh) === 0 && gainOf(loudLow) === 0,
+  "flat leaves the bands at unity even with values retained",
+);
+check(
+  close(gainOf(protDry), 1) && close(gainOf(protWet), 0),
+  "and protection off is a true bypass, not a flat-looking curve",
+);
+
+// Calibration belongs to the room, not to the preset being aired.
+const roomCal = {
+  on: true,
+  lowDb: 5,
+  midDb: 0,
+  highDb: -2,
+  loudness: true,
+  protect: true,
+};
+const withRoom: ProcessorParams = {
+  ...DEFAULT_PARAMS,
+  monitor: { ...DEFAULT_PARAMS.monitor, calibration: roomCal },
+};
+const presetFlat: ProcessorParams = {
+  ...DEFAULT_PARAMS,
+  monitor: {
+    ...DEFAULT_PARAMS.monitor,
+    calibration: { on: false, lowDb: 0, midDb: 0, highDb: 0, loudness: false, protect: false },
+  },
+};
+check(
+  withSessionState(presetFlat, withRoom).monitor.calibration?.on === true,
+  "loading a preset cannot recalibrate the room",
+);
+check(
+  presetSafeParams(withRoom).monitor.calibration?.on === false,
+  "and a saved preset carries no room correction",
+);
+
+/* ── 12 · azimuth alignment ───────────────────────────────────────────── */
+
+console.log("\n12 · azimuth alignment");
+const alignL = internal.alignDelayL as { delayTime: { value: number } };
+const alignR = internal.alignDelayR as { delayTime: { value: number } };
+engine.apply({ ...DEFAULT_PARAMS, align: { on: true, delayMs: 2.5 } });
+check(
+  close(alignR.delayTime.value, 0.0025, 1e-6) && alignL.delayTime.value === 0,
+  "a positive azimuth delays the right channel",
+  `${(alignR.delayTime.value * 1000).toFixed(2)} ms`,
+);
+engine.apply({ ...DEFAULT_PARAMS, align: { on: true, delayMs: -1.25 } });
+check(
+  close(alignL.delayTime.value, 0.00125, 1e-6) && alignR.delayTime.value === 0,
+  "and a negative one delays the left",
+  `${(alignL.delayTime.value * 1000).toFixed(2)} ms`,
+);
+engine.apply({ ...DEFAULT_PARAMS, align: { on: true, delayMs: 9 } });
+check(
+  close(alignR.delayTime.value, 0.005, 1e-6),
+  "capped at 5 ms — beyond that it is a routing fault, not an alignment",
+  `${(alignR.delayTime.value * 1000).toFixed(2)} ms`,
+);
+engine.apply({ ...DEFAULT_PARAMS, align: { on: false, delayMs: 3 } });
+check(
+  alignL.delayTime.value === 0 && alignR.delayTime.value === 0,
+  "off is exactly zero delay, not a small one",
+);
+
+const inputBus = internal.srcGain as Node;
+const chainIn = internal.delayIn as Node;
+check(
+  !(inputBus as unknown as { connections: { to: Node }[] }).connections.some(
+    (e) => e.to === chainIn,
+  ),
+  "the inputs reach the chain through the alignment, never around it",
+);
+check(
+  bestGain(inputBus, chainIn) > 0.99,
+  "and that route is unity",
+  bestGain(inputBus, chainIn).toFixed(3),
+);
+const aligned: ProcessorParams = { ...DEFAULT_PARAMS, align: { on: true, delayMs: 2 } };
+check(
+  withSessionState(DEFAULT_PARAMS, aligned).align.delayMs === 2,
+  "loading a preset cannot move the alignment",
+);
+check(
+  presetSafeParams(aligned).align.on === false,
+  "and a saved preset never carries an installation's mic spacing",
+);
 
 console.log(`\n${passed} checks passed, ${failed} failed.`);
 process.exit(failed === 0 ? 0 : 1);

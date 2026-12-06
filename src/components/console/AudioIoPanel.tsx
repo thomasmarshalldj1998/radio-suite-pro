@@ -19,6 +19,7 @@ import {
   type ChannelMode,
   type InputSlot,
   type MeterSnapshot,
+  type MonitorLatencyResult,
 } from "@/lib/audio/engine";
 import { getFm, subscribeFm, type FmSnapshot } from "@/lib/audio/fm";
 import { formatDb, formatHz, type ProcessorParams } from "@/lib/audio/params";
@@ -152,6 +153,12 @@ export function AudioIoPanel({
     : null;
   const fmOn = params.fm.on;
   const lowLatency = params.psy.latency === "low";
+  const align = params.align ?? { on: false, delayMs: 0 };
+  // The monitor feed's budget: measured buffer/output plus the chain's own
+  // lookahead, read from the nodes in circuit rather than assumed.
+  const budget = engine.monitorLatencyBudget;
+  const [probing, setProbing] = useState(false);
+  const [probe, setProbe] = useState<MonitorLatencyResult | null>(null);
 
   const rebuild = async (patch: { sampleRate?: number; latencyFrames?: number }) => {
     setRebuilding(true);
@@ -159,6 +166,16 @@ export function AudioIoPanel({
       await engine.applyAudioConfig(patch);
     } finally {
       setRebuilding(false);
+    }
+  };
+
+  /** Probe the live graph; the device part is the context's measured values. */
+  const measureLatency = async () => {
+    setProbing(true);
+    try {
+      setProbe(await engine.measureMonitorLatency());
+    } finally {
+      setProbing(false);
     }
   };
 
@@ -484,14 +501,14 @@ export function AudioIoPanel({
             disabled={rebuilding}
             onChange={(e) => void rebuild({ latencyFrames: Number(e.target.value) })}
           >
-            {[256, 512, 1024, 2048, 4096].map((f) => (
+            {[128, 256, 512, 1024, 2048, 4096].map((f) => (
               <option key={f} value={f}>
                 {f} samples · {((f / (activeRate || 48000)) * 1000).toFixed(1)} ms
               </option>
             ))}
           </select>
           <span className="mt-1 block text-readout text-[9px] text-panel-mut">
-            Measured {io.latencyMs.toFixed(1)} ms round trip
+            Measured {io.latencyMs.toFixed(1)} ms output path (buffer + device)
           </span>
         </label>
 
@@ -545,6 +562,53 @@ export function AudioIoPanel({
       <div className="grid gap-3 px-4 py-3 lg:grid-cols-2">
         {renderInput("main")}
         {renderInput("backup")}
+      </div>
+
+      {/* Azimuth: one channel delayed against the other, ahead of the chain. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-border/60 px-4 py-2">
+        <span className="text-[9px] font-semibold tracking-[0.12em] text-panel-mut uppercase">
+          Azimuth
+        </span>
+        <Seg
+          ariaLabel="Azimuth alignment"
+          value={align.on ? "on" : "off"}
+          options={[
+            { value: "off", label: "Off" },
+            { value: "on", label: "Align" },
+          ]}
+          onChange={(v) =>
+            setParams((p) => ({
+              ...p,
+              align: { ...(p.align ?? { on: false, delayMs: 0 }), on: v === "on" },
+            }))
+          }
+        />
+        <input
+          type="range"
+          min={-5}
+          max={5}
+          step={0.05}
+          value={align.delayMs}
+          disabled={!align.on}
+          aria-label="Azimuth delay"
+          onChange={(e) =>
+            setParams((p) => ({
+              ...p,
+              align: { on: true, delayMs: Number(e.target.value) },
+            }))
+          }
+          className="h-1.5 w-full max-w-[220px] cursor-pointer appearance-none rounded-full bg-border accent-signal disabled:opacity-40"
+        />
+        <span className="text-readout text-[10px] text-panel-fg">
+          {!align.on
+            ? "bypassed"
+            : align.delayMs === 0
+              ? "channels aligned"
+              : `${Math.abs(align.delayMs).toFixed(2)} ms · ${align.delayMs > 0 ? "R" : "L"} delayed`}
+        </span>
+        <span className="text-[9px] leading-4 text-panel-mut">
+          Corrects a spaced mic pair or a skewed playout feed. Zero is a true bypass.
+        </span>
       </div>
 
       {/* ── outputs ── */}
@@ -707,7 +771,8 @@ export function AudioIoPanel({
           <p className="mt-1 flex items-center gap-1 text-[9px] leading-4 text-panel-mut">
             <Headphones className="size-3" />
             {lowLatency ? "Low-latency profile" : "Full lookahead quality"} ·{" "}
-            {io.latencyMs.toFixed(1)} ms
+            {budget.totalMs.toFixed(1)} ms to the speaker ·{" "}
+            {io.quantum || cfg.latencyFrames} fr
           </p>
 
           <select
@@ -724,6 +789,85 @@ export function AudioIoPanel({
               </option>
             ))}
           </select>
+
+          {/* Patch point: the headphones can audition the processed programme
+              bus or the exact feed the encoder is handed. */}
+          <div className="mt-3 grid grid-cols-2 gap-1 rounded border border-border/60 p-0.5">
+            {(["program", "stream"] as const).map((src) => (
+              <button
+                key={src}
+                type="button"
+                aria-pressed={params.monitor.source === src}
+                onClick={() => {
+                  setParams((p) => ({ ...p, monitor: { ...p.monitor, source: src } }));
+                  engine.setMonitorSource(src);
+                  // A probe describes the feed that was auditioned.
+                  setProbe(null);
+                }}
+                className={cn(
+                  "rounded px-2 py-1 text-[9px] font-semibold tracking-[0.1em] uppercase transition-colors",
+                  params.monitor.source === src
+                    ? "bg-signal/15 text-signal"
+                    : "text-panel-mut hover:text-panel-fg",
+                )}
+              >
+                {src === "stream" ? "Stream feed" : "Programme"}
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-[9px] leading-4 text-panel-mut">
+            {params.monitor.source === "stream"
+              ? "Headphones carry exactly what the encoder is sent — TX feed picker, Web/HD trim and channel matrix included. The stream itself is untouched."
+              : "Headphones carry the master programme bus."}
+          </p>
+
+          {/* Latency budget: what is measured, what the chain spends. */}
+          <div className="mt-3 rounded border border-border/60 bg-[#07090e]/60 px-2 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[9px] font-semibold tracking-[0.12em] text-panel-mut uppercase">
+                Monitor latency
+              </span>
+              <button
+                type="button"
+                onClick={() => void measureLatency()}
+                disabled={probing || !engineOn}
+                title="Correlate the input against the monitor tap on the audio thread — nothing is injected, so this is safe on air"
+                className="rounded border border-border/60 px-2 py-0.5 text-[9px] text-panel-mut transition-colors hover:text-foreground disabled:opacity-50"
+              >
+                {probing ? "Probing…" : "Probe"}
+              </button>
+            </div>
+            <p className="mt-1 text-readout text-[10px] text-panel-fg">
+              {budget.totalMs.toFixed(1)} ms = chain {budget.chainMs.toFixed(1)} +
+              buffer {budget.bufferMs.toFixed(1)} + out {budget.outputMs.toFixed(1)}
+            </p>
+            <p className="mt-0.5 text-[9px] leading-4 text-panel-mut">
+              chain = declip {budget.declipMs.toFixed(2)} + lookahead{" "}
+              {budget.limiterMs.toFixed(2)}
+              {budget.airDelayMs > 0
+                ? ` + air delay ${(budget.airDelayMs / 1000).toFixed(1)} s`
+                : ""}{" "}
+              ms
+            </p>
+            {budget.unreported.length > 0 && (
+              <p className="mt-0.5 text-[9px] leading-4 text-panel-mut">
+                Not reported by the browser: {budget.unreported.join(" · ")}
+              </p>
+            )}
+            {probe &&
+              (probe.ok ? (
+                <p className="mt-1 text-[9px] leading-4 text-signal">
+                  Probe: {probe.measurement.chainSamples} samples ·{" "}
+                  {probe.measurement.chainMs.toFixed(2)} ms of chain ·{" "}
+                  {probe.measurement.totalMs.toFixed(1)} ms to the speaker ·
+                  correlation {Math.round(probe.measurement.confidence * 100)}%
+                </p>
+              ) : (
+                <p className="mt-1 text-[9px] leading-4 text-meter-warn">
+                  {probe.reason}
+                </p>
+              ))}
+          </div>
 
           <div className="mt-3 flex items-center justify-between">
             <span className="text-[9px] font-semibold tracking-[0.12em] text-panel-mut uppercase">

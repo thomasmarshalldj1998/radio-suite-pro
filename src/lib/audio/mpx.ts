@@ -12,6 +12,8 @@
  *                       + pilot·sin(φ)          8–10 %       │
  *                       + RDS·biphase·sin(3φ)   57 kHz       │
  *                       + SCA·sin(ψ)            67 kHz       │
+ *                         (ψ FM-modulated by band-limited programme audio
+ *                          when the SCA carries sound, else unmodulated)
  *                       → composite clipper (ceiling %)  ─────┘
  *
  * Deviation accounting: the composite is normalised so ±1.0 = ±75 kHz =
@@ -35,19 +37,27 @@ export const RDS_BIT_RATE = 1187.5;
 /** Pilot frequency — every subcarrier derives from this phase accumulator. */
 const PILOT_HZ = 19000;
 const SCA_HZ = 67000;
+/** SCA programme bandwidth — keeps the FM sidebands inside the 67 kHz slot. */
+const SCA_AUDIO_HZ = 5000;
+/** SCA peak deviation at a 10 % injection level, Hz. */
+const SCA_DEV_HZ = 2500;
 
 /** Pre-emphasis time constants → corner frequency 1/(2πτ). */
-export const EMPHASIS_TAU: Record<"50" | "75", number> = {
+export const EMPHASIS_TAU: Record<"25" | "50" | "75", number> = {
+  "25": 25e-6,
   "50": 50e-6,
   "75": 75e-6,
 };
 
-export function emphasisCornerHz(emphasis: "50" | "75"): number {
+/** Any time constant that is actually in circuit (i.e. emphasis not off). */
+export type EmphasisTau = Exclude<FmParams["emphasis"], "off">;
+
+export function emphasisCornerHz(emphasis: EmphasisTau): number {
   return 1 / (2 * Math.PI * EMPHASIS_TAU[emphasis]);
 }
 
 /** Ideal pre-emphasis gain at f: |H| = √(1 + (2πfτ)²). */
-export function emphasisBoostDb(emphasis: "50" | "75", fHz: number): number {
+export function emphasisBoostDb(emphasis: EmphasisTau, fHz: number): number {
   const w = 2 * Math.PI * fHz * EMPHASIS_TAU[emphasis];
   return 10 * Math.log10(1 + w * w);
 }
@@ -305,7 +315,7 @@ export function rdsRtPlusTags(rt: string): RdsTag[] {
 }
 
 /** A slot in the repeating group cycle. */
-export type RdsSlot = "0A" | "2A" | "3A" | "11A";
+export type RdsSlot = "0A" | "2A" | "3A" | "11A" | "4A" | "10A";
 
 /**
  * The repeating group cycle: four PS groups, a text group, another four PS
@@ -329,6 +339,11 @@ export const RDS_SCHEDULE: readonly RdsSlot[] = [
   "2A",
   "3A",
   "11A",
+  // Clock time (once a minute) and the PTY name slot in at the end of the
+  // cycle when they have something to say; otherwise they are stepped over
+  // and the 0A/2A cadence is exactly as before.
+  "4A",
+  "10A",
 ];
 
 function crc10(data16: number): number {
@@ -420,13 +435,46 @@ export class RdsBitSource {
   private af: number[] = [];
   private scroll = false;
   private delayMs = 0;
+  /** Music (1) / speech (0) flag, group 0A block B bit 3. */
+  private ms = 1;
+  private ptyn = "";
+  /** Which half of the eight-character PTY name the next 10A group carries. */
+  private ptynAb = 0;
+  private clockOn = false;
+  /** RadioText presentation and the second line the `alternate` mode swaps in. */
+  private rtMode: "static" | "scroll" | "alternate" = "static";
+  private rtAlt = "";
+  private rtScrollStep = 0;
+  private rtAltOn = false;
+  /** Local time offset in half hours, east positive. */
+  private clockOffset = 0;
+  /** UTC minute the last clock group described, so it goes out once a minute. */
+  private lastCtMinute = -1;
+  private now: () => number = () => Date.now();
   pi = 0x1234;
   pty = 10;
   tp = 0;
+  /** Traffic announcement in progress — bit 4 of block B in group 0A. */
+  ta = 0;
+  /**
+   * DI stereo bit. Defaults to mono so a bare encoder never claims a pilot it
+   * is not transmitting; the generator sets it from the MPX state.
+   */
+  stereo = false;
+  /** Position in the AF method-A cycle (count group, then pairs). */
+  private afStep = 0;
   /** Groups emitted since construction — a stall shows up as no advance. */
   groups = 0;
 
-  constructor(pi: number, ps: string, pty = 10, tp = 0) {
+  constructor(
+    pi: number,
+    ps: string,
+    pty = 10,
+    tp = 0,
+    /** Clock source — tests pin it, the encoder reads the wall clock. */
+    clock: () => number = () => Date.now(),
+  ) {
+    this.now = clock;
     this.pi = pi & 0xffff;
     this.pty = pty & 0x1f;
     this.tp = tp & 1;
@@ -463,6 +511,14 @@ export class RdsBitSource {
       mpx.rdsDelayMs ?? 0,
       mpx.rdsRtPlus ? 1 : 0,
       (mpx.rdsAf ?? []).join(","),
+      mpx.rdsMusic === false ? 0 : 1,
+      mpx.rdsPtyn ?? "",
+      mpx.rdsClock ? 1 : 0,
+      mpx.rdsClockOffset ?? 0,
+      mpx.rdsRtMode ?? "static",
+      mpx.rdsRtAlt ?? "",
+      mpx.rdsTp ? 1 : 0,
+      mpx.rdsTa ? 1 : 0,
     ].join("|");
   }
 
@@ -477,6 +533,14 @@ export class RdsBitSource {
     scroll?: boolean;
     delayMs?: number;
     rtPlus?: boolean;
+    ms?: boolean;
+    ptyn?: string;
+    clock?: boolean;
+    clockOffset?: number;
+    rtMode?: "static" | "scroll" | "alternate";
+    rtAlt?: string;
+    ta?: boolean;
+    stereo?: boolean;
   }): void {
     if (cfg.pi !== undefined) this.pi = cfg.pi & 0xffff;
     if (cfg.pty !== undefined) this.pty = cfg.pty & 0x1f;
@@ -485,6 +549,29 @@ export class RdsBitSource {
     if (cfg.rtPlus !== undefined) this.rtPlus = cfg.rtPlus;
     if (cfg.af !== undefined) this.af = cfg.af.slice(0, 8);
     if (cfg.delayMs !== undefined) this.delayMs = Math.max(0, cfg.delayMs);
+    if (cfg.ms !== undefined) this.ms = cfg.ms ? 1 : 0;
+    if (cfg.ta !== undefined) this.ta = cfg.ta ? 1 : 0;
+    if (cfg.stereo !== undefined) this.stereo = cfg.stereo;
+    if (cfg.ptyn !== undefined) {
+      const ptyn = RdsBitSource.sanitise(cfg.ptyn).slice(0, 8);
+      // a new name restarts at the first half and flips the A/B flag, which is
+      // how a receiver knows to drop the text it already has
+      if (ptyn !== this.ptyn) this.ptynAb = 0;
+      this.ptyn = ptyn;
+    }
+    if (cfg.clock !== undefined) {
+      if (cfg.clock && !this.clockOn) this.lastCtMinute = -1;
+      this.clockOn = cfg.clock;
+    }
+    if (cfg.clockOffset !== undefined) {
+      this.clockOffset = Math.max(-48, Math.min(48, Math.round(cfg.clockOffset)));
+    }
+    if (cfg.rtMode !== undefined && cfg.rtMode !== this.rtMode) {
+      this.rtMode = cfg.rtMode;
+      this.rtScrollStep = 0;
+      this.rtAltOn = false;
+    }
+    if (cfg.rtAlt !== undefined) this.rtAlt = RdsBitSource.sanitise(cfg.rtAlt);
 
     const ps = cfg.ps === undefined ? undefined : RdsBitSource.sanitise(cfg.ps);
     const rt =
@@ -501,7 +588,7 @@ export class RdsBitSource {
       this.applied = true;
       return;
     }
-    this.pending = { at: Date.now() + this.delayMs, ps, rt };
+    this.pending = { at: this.now() + this.delayMs, ps, rt };
   }
 
   /** Compatibility shim for PS-only call sites. */
@@ -532,14 +619,39 @@ export class RdsBitSource {
     return (cycle + cycle).slice(step, step + 8);
   }
 
+  /** The 64-character RadioText field this pass should carry. */
+  private rtWindow(): string {
+    if (this.rtMode === "alternate" && this.rtAlt.length > 0) {
+      return this.rtAltOn ? this.rtAlt : this.rt;
+    }
+    if (this.rtMode === "scroll" && this.rt.length > 0) {
+      // marquee: one four-character gap after the text, then wrap, so the
+      // field reads continuously and a receiver never shows a jump
+      const cycle = `${this.rt}    `;
+      const step = ((this.rtScrollStep % cycle.length) + cycle.length) % cycle.length;
+      return (cycle + cycle + " ".repeat(64)).slice(step, step + 64);
+    }
+    return this.rt;
+  }
+
   /**
-   * Group 0A block C. The count field states how many alternatives *this*
-   * group carries, so a single entry is always an honest announcement even
-   * when the station lists several frequencies.
+   * Group 0A block C — an AF method-A list. The first group of the cycle
+   * carries the number of frequencies in the high byte and AF 1 in the low
+   * byte; the following groups carry the rest two at a time, padded with the
+   * no-AF filler where the list runs out. The list cycles, so a receiver sees
+   * every alternative however long it listens.
    */
   private afBlockC(): number {
-    const first = this.af.map(rdsAfCode).find((code) => code > 0);
-    return first ? (1 << 8) | first : 0xdce8;
+    const codes = this.af.map(rdsAfCode).filter((code) => code > 0);
+    if (codes.length === 0) return 0xdce8;
+    const groups = 1 + Math.ceil((codes.length - 1) / 2);
+    const step = this.afStep % groups;
+    this.afStep = (step + 1) % groups;
+    if (step === 0) return (codes.length << 8) | codes[0];
+    const i = 1 + (step - 1) * 2;
+    // an unfilled slot is padded with the 0xE0 filler, never a repeat of a
+    // frequency the receiver has already scanned
+    return (codes[i] << 8) | (codes[i + 1] ?? 0xe0);
   }
 
   /**
@@ -557,7 +669,11 @@ export class RdsBitSource {
         (slot === "2A" && this.rt.length > 0) ||
         ((slot === "3A" || slot === "11A") &&
           this.rtPlus &&
-          this.rt.length > 0);
+          this.rt.length > 0) ||
+        (slot === "4A" &&
+          this.clockOn &&
+          new Date(this.now()).getUTCMinutes() !== this.lastCtMinute) ||
+        (slot === "10A" && this.ptyn.length > 0);
       if (usable) {
         this.slot = (at + 1) % len;
         return slot;
@@ -600,7 +716,7 @@ export class RdsBitSource {
   }
 
   private buildGroup(): void {
-    this.applyPending(Date.now());
+    this.applyPending(this.now());
     const slot = this.nextSlot();
 
     let blockB: number;
@@ -611,7 +727,7 @@ export class RdsBitSource {
       const seg = this.rtSeg; // four-bit text address on 2A
       blockB =
         (2 << 12) | (0 << 11) | (this.tp << 10) | (this.pty << 5) | (0 << 4) | seg;
-      const text = (this.rt + "\r".repeat(64)).slice(0, 64);
+      const text = (this.rtWindow() + "\r".repeat(64)).slice(0, 64);
       blockC =
         ((text.charCodeAt(seg * 4) & 0xff) << 8) |
         (text.charCodeAt(seg * 4 + 1) & 0xff);
@@ -619,6 +735,11 @@ export class RdsBitSource {
         ((text.charCodeAt(seg * 4 + 2) & 0xff) << 8) |
         (text.charCodeAt(seg * 4 + 3) & 0xff);
       this.rtSeg = (seg + 1) & 15;
+      if (this.rtSeg === 0) {
+        // a full pass has gone out: advance the marquee / swap the A-B line
+        this.rtScrollStep += 1;
+        this.rtAltOn = !this.rtAltOn;
+      }
     } else if (slot === "3A") {
       // ODA announcement: the AGTC names group 11A as the data carrier and
       // block C carries the RT+ application identification
@@ -627,14 +748,60 @@ export class RdsBitSource {
       blockD = 0;
     } else if (slot === "11A") {
       ({ blockB, blockC, blockD } = this.rtPlusBlocks());
+    } else if (slot === "4A") {
+      // Clock time and date (IEC 62106 §6.5): a 17-bit Modified Julian Day
+      // spread over blocks B and C, then UTC hour and minute and the local
+      // offset. One group per minute, so a receiver's clock stays right.
+      const d = new Date(this.now());
+      const y = d.getUTCFullYear() - 1900;
+      const month = d.getUTCMonth();
+      const leap = month <= 1 ? 1 : 0;
+      const mjd =
+        14956 +
+        d.getUTCDate() +
+        Math.floor((y - leap) * 365.25) +
+        Math.floor((month + 2 + leap * 12) * 30.6001);
+      const hour = d.getUTCHours();
+      const minute = d.getUTCMinutes();
+      const off = Math.max(-48, Math.min(48, Math.round(this.clockOffset)));
+      blockB =
+        (4 << 12) |
+        (this.tp << 10) |
+        (this.pty << 5) |
+        ((mjd >> 15) & 0b11);
+      blockC = (((mjd & 0x7fff) << 1) | ((hour >> 4) & 1)) & 0xffff;
+      blockD =
+        (((hour & 0xf) << 12) |
+          ((minute & 0x3f) << 6) |
+          ((off < 0 ? 1 : 0) << 5) |
+          (Math.abs(off) & 0x1f)) &
+        0xffff;
+      this.lastCtMinute = minute;
+    } else if (slot === "10A") {
+      // PTY name: four characters per group, the A/B flag choosing the first
+      // or second half of the eight-character name.
+      const half = this.ptynAb & 1;
+      const text = RdsBitSource.pad8(this.ptyn);
+      const i = half * 4;
+      blockB = (10 << 12) | (this.tp << 10) | (this.pty << 5) | (half << 4);
+      blockC = (this.char(text, i) << 8) | this.char(text, i + 1);
+      blockD = (this.char(text, i + 2) << 8) | this.char(text, i + 3);
+      this.ptynAb ^= 1;
     } else {
       const seg = this.psSeg;
-      // B: group type 0A, B0=0, TP, PTY, TA=0, MS=1 (music), DI (the stereo
-      // bit rotates with the segment per the DI spread), C1C0 = address
-      const di = (0b1000 >> seg) & 1;
+      // B: group type 0A, B0=0, TP, PTY, TA, MS (music/speech), DI, C1C0 = address
+      // DI bit 3 is the stereo flag and lives in segment 0; the other DI bits
+      // are unused here, so no other segment carries a set bit.
+      const di = seg === 0 && this.stereo ? 1 : 0;
       blockB =
-        (0 << 12) | (0 << 11) | (this.tp << 10) | (this.pty << 5) | (0 << 4) |
-        (1 << 3) | (di << 2) | seg;
+        (0 << 12) |
+        (0 << 11) |
+        (this.tp << 10) |
+        (this.pty << 5) |
+        (this.ta << 4) |
+        (this.ms << 3) |
+        (di << 2) |
+        seg;
       const window = this.psWindow();
       blockC = this.afBlockC();
       blockD =
@@ -706,6 +873,18 @@ export interface MpxTickStats {
   pilotOn: boolean;
   /** The RDS subcarrier is injected at a non-zero level. */
   rdsOn: boolean;
+  /** BS.412 power limiter engaged. */
+  powerLimitOn: boolean;
+  /** The limit being held, dBr (0 = the BS.412 clause itself). */
+  powerLimitDbr: number;
+  /** Slow gain the limiter is taking out of the audio, dB (0 = none). */
+  powerLimitedDb: number;
+  /** Multiplex power over the limiter's ≈8 s control window, dBr. */
+  fastPowerDbr: number;
+  /** Total clipper drive in circuit (manual + adaptive), dB. */
+  clipDriveDb: number;
+  /** The adaptive part of that drive, dB (0 when the feature is off). */
+  autoClipDb: number;
 }
 
 const OVER_SUSTAIN_MS = 5000;
@@ -722,10 +901,29 @@ export class MpxGenerator {
   private upS: PolyphaseUpsampler;
   private monoBuf: Float32Array;
   private sideBuf: Float32Array;
+  /** L−R band limiter for multipath protection; null at full bandwidth. */
+  private sideLpf: FirFilter | null = null;
+  private sideBw = 15000;
+  private sideProc: Float32Array;
   private empOutL: Float32Array;
   private empOutR: Float32Array;
   private sideHi: Float32Array;
   private compBuf: Float32Array;
+
+  // SCA audio path: unemphasised mono → 5 kHz band limit → ×4 → FM deviation
+  private upSca: PolyphaseUpsampler;
+  private scaBuf: Float32Array;
+  private scaProc: Float32Array;
+  private scaHi: Float32Array;
+  private scaLpf: FirFilter;
+
+  // combo test signal (50 Hz square + 20 Hz–15 kHz sweep), block-continuous
+  private testL: Float32Array;
+  private testR: Float32Array;
+  private testSqPhase = 0;
+  private testSweepPhase = 0;
+  private testSweepPos = 0;
+  private testTonePhase = 0;
 
   // RDS
   private rdsBits: RdsBitSource;
@@ -748,6 +946,8 @@ export class MpxGenerator {
   // metering
   private maxPre = 0;
   private maxM = 0;
+  /** Extra composite-clipper drive for this block (1 = none). */
+  private drive = 1;
   private maxS = 0;
   private clipSamples = 0;
   private totalSamples = 0;
@@ -762,7 +962,21 @@ export class MpxGenerator {
   private mpxWindowSum = 0;
   private mpxWindowN = 0;
   private readonly mpxBlockSamples: number;
-  private readonly mpxMaxBlocks: number;
+  /** Window length in composite samples — the clause's 60 s, exactly. */
+  private readonly mpxMaxSamples: number;
+
+  // BS.412 multiplex-power limiter: a slow gain on the L/R terms only, so the
+  // pilot and the RDS subcarrier keep their deviation while the total power
+  // falls. The legal metric is a 60 s integral, so the controller is slow.
+  private powerGain = 1;
+  private powerReductionDb = 0;
+  private fastMeanSquare = 0;
+  /** ≈2 s EWMA of programme (pre-composite) mean square, for crest sensing. */
+  private audioMs = 0;
+  /** Adaptive clipper drive currently in circuit, dB. */
+  private autoDriveDb = 0;
+  private lastBlockDbr = -120;
+  private readonly powerBlockSeconds: number;
 
   private readonly block: number;
 
@@ -773,7 +987,11 @@ export class MpxGenerator {
     this.block = blockSize;
     // 100 ms energy blocks, enough of them to cover the BS.412 60 s interval
     this.mpxBlockSamples = Math.max(16, Math.round(this.outRate / 10));
-    this.mpxMaxBlocks = Math.round(MPX_WINDOW_SECONDS * 10);
+    // Cap by samples, not by block count: batches do not divide into 100 ms
+    // blocks, so counting blocks made the "60 s" window as long as 102 s —
+    // and a longer window under-reports every excursion over the limit.
+    this.mpxMaxSamples = Math.round(MPX_WINDOW_SECONDS * this.outRate);
+    this.powerBlockSeconds = (blockSize * 4) / this.outRate;
     const tau = fm.emphasis === "off" ? null : EMPHASIS_TAU[fm.emphasis];
     const empTaps = this.designEmphasis(tau);
 
@@ -788,10 +1006,29 @@ export class MpxGenerator {
     this.upS = new PolyphaseUpsampler(proto);
     this.monoBuf = new Float32Array(blockSize);
     this.sideBuf = new Float32Array(blockSize);
+    this.sideProc = new Float32Array(blockSize);
     this.empOutL = new Float32Array(blockSize);
     this.empOutR = new Float32Array(blockSize);
     this.sideHi = new Float32Array(blockSize * 4);
     this.compBuf = new Float32Array(blockSize * 4);
+    this.upSca = new PolyphaseUpsampler(proto);
+    this.scaBuf = new Float32Array(blockSize);
+    this.scaProc = new Float32Array(blockSize);
+    this.scaHi = new Float32Array(blockSize * 4);
+    // 5 kHz SCA audio limit: the FM sidebands then stay inside 67 ±7.5 kHz
+    this.scaLpf = new FirFilter(
+      designShapedLpf({
+        sampleRate: inRate,
+        taps: 129,
+        passHz: SCA_AUDIO_HZ - 500,
+        transHz: SCA_AUDIO_HZ,
+        stopbandDb: 70,
+        shapeDb: () => 0,
+      }),
+      blockSize,
+    );
+    this.testL = new Float32Array(blockSize);
+    this.testR = new Float32Array(blockSize);
 
     this.rdsPs = fm.mpx.rdsPs;
     this.rdsBits = new RdsBitSource(
@@ -805,6 +1042,15 @@ export class MpxGenerator {
       scroll: fm.mpx.rdsScroll,
       delayMs: fm.mpx.rdsDelayMs,
       rtPlus: fm.mpx.rdsRtPlus,
+      ms: fm.mpx.rdsMusic !== false,
+      ptyn: fm.mpx.rdsPtyn ?? "",
+      clock: fm.mpx.rdsClock === true,
+      clockOffset: fm.mpx.rdsClockOffset ?? 0,
+      rtMode: fm.mpx.rdsRtMode ?? "static",
+      rtAlt: fm.mpx.rdsRtAlt ?? "",
+      tp: fm.mpx.rdsTp ? 1 : 0,
+      ta: fm.mpx.rdsTa === true,
+      stereo: fm.mpx.on && fm.mpx.pilotPct > 0,
     });
     this.rdsSig = RdsBitSource.signature(fm.mpx);
     this.rdsGroupsAtStats = 0;
@@ -814,6 +1060,41 @@ export class MpxGenerator {
     this.rdsShaper2 = Biquad.lowpass(2400, this.outRate);
     this.wPilot = (2 * Math.PI * PILOT_HZ) / this.outRate;
     this.wSca = (2 * Math.PI * SCA_HZ) / this.outRate;
+    this.configureSideLpf(fm.mpx.multipath);
+  }
+
+  /**
+   * Stereo (L−R) band limit for multipath protection. 15 kHz is no filter at
+   * all — the per-channel 15 kHz brickwall already covers it — so the feature
+   * really is off unless a narrower band is chosen.
+   */
+  private configureSideLpf(
+    mp: { on?: boolean; bandwidthHz?: number } | undefined,
+  ): void {
+    const bw = mp?.on
+      ? Math.max(6000, Math.min(15000, Math.round(mp.bandwidthHz ?? 15000)))
+      : 15000;
+    if (bw === this.sideBw && (this.sideLpf || bw >= 15000)) return;
+    this.sideBw = bw;
+    if (bw >= 15000) {
+      this.sideLpf = null;
+      return;
+    }
+    const nyquist = this.inRate / 2;
+    this.sideLpf = new FirFilter(
+      designShapedLpf({
+        sampleRate: this.inRate,
+        taps: 161,
+        passHz: bw,
+        // A 1.5 kHz transition puts the 13–15 kHz region multipath protection
+        // is aimed at deep in the stopband, not on its shoulder.
+        transHz: Math.min(nyquist - 500, bw + 1500),
+        stopbandDb: 70,
+        // Flat passband: multipath protection is a band limit, not a shelf.
+        shapeDb: () => 0,
+      }),
+      this.block,
+    );
   }
 
   /** Emphasis shelf × 15 kHz brickwall (transition 15→18 kHz, ≥75 dB down). */
@@ -834,6 +1115,10 @@ export class MpxGenerator {
       (this.fm.emphasis === "off" ? null : EMPHASIS_TAU[this.fm.emphasis]);
     const rdsSig = RdsBitSource.signature(fm.mpx);
     this.fm = fm;
+    this.configureSideLpf(fm.mpx.multipath);
+    // DI follows the pilot: a receiver can only decode stereo from a pilot it
+    // can lock, so the flag clears whenever the pilot does.
+    this.rdsBits.stereo = fm.mpx.on && fm.mpx.pilotPct > 0;
     if (tauChanged) {
       const tau = fm.emphasis === "off" ? null : EMPHASIS_TAU[fm.emphasis];
       const empTaps = this.designEmphasis(tau);
@@ -846,12 +1131,20 @@ export class MpxGenerator {
       this.rdsBits.setConfig({
         pi: RdsBitSource.parsePi(fm.mpx.rdsPi, this.rdsBits.pi),
         pty: fm.mpx.rdsPty,
+        ms: fm.mpx.rdsMusic !== false,
+        ptyn: fm.mpx.rdsPtyn ?? "",
+        clock: fm.mpx.rdsClock === true,
+        clockOffset: fm.mpx.rdsClockOffset ?? 0,
         ps: fm.mpx.rdsPs,
         rt: fm.mpx.rdsRt,
         af: fm.mpx.rdsAf,
         scroll: fm.mpx.rdsScroll,
         delayMs: fm.mpx.rdsDelayMs,
         rtPlus: fm.mpx.rdsRtPlus,
+        rtMode: fm.mpx.rdsRtMode ?? "static",
+        rtAlt: fm.mpx.rdsRtAlt ?? "",
+        tp: fm.mpx.rdsTp ? 1 : 0,
+        ta: fm.mpx.rdsTa === true,
       });
     }
   }
@@ -865,33 +1158,136 @@ export class MpxGenerator {
     const n = Math.min(l.length, this.block);
     const clen = n * 4;
 
+    // 0. test signal replaces the programme (never the caller's arrays):
+    //  - combo: 50 Hz square on the mono sum + a 5 s 20 Hz–15 kHz sweep in L−R
+    //  - left/right: a 1 kHz tone in one channel only (separation proof)
+    //  - pilot: silence, so only pilot / RDS / SCA reach the exciter
+    const test = fm.mpx.testTone ?? "off";
+    let srcL = l;
+    let srcR = r;
+    if (test !== "off") {
+      const { testL, testR } = this;
+      if (test === "pilot") {
+        testL.fill(0, 0, n);
+        testR.fill(0, 0, n);
+      } else if (test === "combo") {
+        for (let i = 0; i < n; i++) {
+          this.testSqPhase += 50 / this.inRate;
+          if (this.testSqPhase >= 1) this.testSqPhase -= 1;
+          const sq = this.testSqPhase < 0.5 ? 0.7 : -0.7;
+          this.testSweepPos += 1 / (5 * this.inRate);
+          if (this.testSweepPos >= 1) this.testSweepPos -= 1;
+          // 20 Hz × 750^t → 15 kHz at the end of the sweep
+          const f = 20 * Math.pow(750, this.testSweepPos);
+          this.testSweepPhase += f / this.inRate;
+          if (this.testSweepPhase >= 1) this.testSweepPhase -= 1;
+          const sw = 0.5 * Math.sin(2 * Math.PI * this.testSweepPhase);
+          testL[i] = sq + sw;
+          testR[i] = sq - sw;
+        }
+      } else {
+        // left / right: a 1 kHz tone in one channel only
+        for (let i = 0; i < n; i++) {
+          this.testTonePhase += 1000 / this.inRate;
+          if (this.testTonePhase >= 1) this.testTonePhase -= 1;
+          const v = 0.8 * Math.sin(2 * Math.PI * this.testTonePhase);
+          testL[i] = test === "left" ? v : 0;
+          testR[i] = test === "right" ? v : 0;
+        }
+      }
+      srcL = testL;
+      srcR = testR;
+    }
+
     // 1. per-channel emphasis + 15 kHz brickwall
-    this.empL.process(l.subarray(0, n), this.empOutL);
-    this.empR.process(r.subarray(0, n), this.empOutR);
+    this.empL.process(srcL.subarray(0, n), this.empOutL);
+    this.empR.process(srcR.subarray(0, n), this.empOutR);
 
     // 2. stereo matrix at the input rate
+    let aSq = 0;
     for (let i = 0; i < n; i++) {
       const m = 0.5 * (this.empOutL[i] + this.empOutR[i]);
       const s = 0.5 * (this.empOutL[i] - this.empOutR[i]);
       this.monoBuf[i] = m;
       this.sideBuf[i] = s;
+      aSq += m * m + s * s;
       const am = Math.abs(m);
       if (am > this.maxM) this.maxM = am;
       const as = Math.abs(s);
       if (as > this.maxS) this.maxS = as;
     }
+    this.trackAudioDensity(aSq / Math.max(1, n));
 
     // 3. ×4 interpolation to the composite rate
     this.upM.process(this.monoBuf.subarray(0, n), this.compBuf);
     const sideHi = this.sideHi;
-    this.upS.process(this.sideBuf.subarray(0, n), sideHi);
+    // Multipath protection: the L−R band is narrowed before it reaches the
+    // 38 kHz subcarrier, where multipath noise lives. The mono L+R band keeps
+    // its full bandwidth, so coverage and centre-channel detail survive.
+    if (this.sideLpf) {
+      this.sideLpf.process(this.sideBuf.subarray(0, n), this.sideProc);
+      this.upS.process(this.sideProc.subarray(0, n), sideHi);
+    } else {
+      this.upS.process(this.sideBuf.subarray(0, n), sideHi);
+    }
+
+    // SCA audio: the subcarrier is FM-modulated by band-limited mono programme
+    // (no pre-emphasis — SCA is a separate service, not the FM programme path).
+    const scaOn = fm.mpx.on && fm.mpx.scaPct > 0;
+    const scaAudio = scaOn && fm.mpx.scaSource === "program";
+    if (scaAudio) {
+      for (let i = 0; i < n; i++) this.scaBuf[i] = 0.5 * (srcL[i] + srcR[i]);
+      this.scaLpf.process(this.scaBuf.subarray(0, n), this.scaProc);
+      this.upSca.process(this.scaProc.subarray(0, n), this.scaHi);
+    }
 
     // 4. subcarrier synthesis + clipper (single pass, exact phase lock:
     //    38 kHz = cos 2φ, RDS carrier = sin 3φ all derive from φ)
-    const gain = 0.9;
+    this.applyPowerLimit();
+    const pg = this.powerGain;
+    // Extra drive into the composite clipper. The ceiling still caps total
+    // deviation, so what this recovers is the headroom the pilot, RDS and
+    // subcarrier peaks leave unused on every peak that does not coincide.
+    // Adaptive composite drive: full allowance on dense programme (≤6 dB
+    // crest), backing out to none on percussive material (≥12 dB crest), at a
+    // slew slow enough to hear as loudness rather than pumping.
+    if (fm.mpx.clipAuto === true) {
+      const autoMax = Math.max(0, Math.min(6, fm.mpx.clipAutoMaxDb ?? 3));
+      const peak = this.maxM + this.maxS;
+      const rms = Math.sqrt(Math.max(0, this.audioMs));
+      const crestDb =
+        peak > 1e-9 && rms > 1e-9
+          ? 20 * Math.log10(peak / rms)
+          : 20;
+      const want = autoMax * Math.max(0, Math.min(1, (12 - crestDb) / 6));
+      const step = 0.5 * this.powerBlockSeconds; // never faster than 0.5 dB/s
+      this.autoDriveDb += Math.max(
+        -step,
+        Math.min(step, want - this.autoDriveDb),
+      );
+    } else {
+      this.autoDriveDb = 0;
+    }
+    this.drive = Math.pow(
+      10,
+      (Math.max(0, Math.min(6, fm.mpx.clipDriveDb ?? 0)) + this.autoDriveDb) / 20,
+    );
+    const gain = 0.9 * this.drive;
     const pilot = fm.mpx.on ? fm.mpx.pilotPct / 100 : 0;
     const rds = fm.mpx.on && fm.mpx.rdsPct > 0 ? fm.mpx.rdsPct / 100 : 0;
-    const sca = fm.mpx.on && fm.mpx.scaPct > 0 ? fm.mpx.scaPct / 100 : 0;
+    const sca = scaOn ? fm.mpx.scaPct / 100 : 0;
+    // Quadrature RDS: cos 3φ instead of sin 3φ keeps RDS peaks away from the
+    // pilot and main-channel peaks for the same RDS deviation.
+    const rdsQ = fm.mpx.rdsQuadrature === true;
+    // SCA peak deviation, radians per composite sample: level-scaled, capped at
+    // the 10 % injection that FCC 73.319 allows (2.5 kHz at 10 %).
+    const scaDevHz =
+      SCA_DEV_HZ * Math.min(1, (fm.mpx.scaPct ?? 0) / 10);
+    const wScaDev = (2 * Math.PI * scaDevHz) / this.outRate;
+    // The phase flip is a transmitter proof, so it only applies while a test
+    // signal is selected — programme never gets inverted on air.
+    const invert = fm.mpx.testPhase === true && test !== "off";
+    let testSamples = this.totalSamples;
     const ceil = Math.min(1.2, fm.mpx.ceilingPct / 100);
     const alarm = fm.mpx.alarmPct / 100;
     let phi = this.phi;
@@ -913,11 +1309,13 @@ export class MpxGenerator {
     for (let i = 0; i < clen; i++) {
       phi += this.wPilot;
       if (phi > Math.PI * 2) phi -= Math.PI * 2;
-      psi += this.wSca;
-      if (psi > Math.PI * 2) psi -= Math.PI * 2;
+      psi += this.wSca + (scaAudio ? wScaDev * this.scaHi[i] : 0);
+      while (psi > Math.PI * 2) psi -= Math.PI * 2;
+      while (psi < 0) psi += Math.PI * 2;
       const s1 = Math.sin(phi);
       const cos2 = 1 - 2 * s1 * s1; // cos 2φ
       const sin3 = s1 * (3 - 4 * s1 * s1); // sin 3φ
+      const carrier3 = rdsQ ? Math.cos(3 * phi) : sin3;
 
       let rdsW = 0;
       if (rds > 0) {
@@ -939,15 +1337,20 @@ export class MpxGenerator {
       }
 
       const pre =
-        gain * comp[i] +
-        gain * sideHi[i] * cos2 +
+        gain * pg * comp[i] +
+        gain * pg * sideHi[i] * cos2 +
         pilot * s1 +
-        rds * rdsW * sin3 +
+        rds * rdsW * carrier3 +
         sca * Math.sin(psi);
       const apre = pre < 0 ? -pre : pre;
       if (apre > maxPre) maxPre = apre;
       if (apre > alarm) over++;
-      const out = apre > ceil ? (pre > 0 ? ceil : -ceil) : pre;
+      // Combo phase check: invert the whole composite on alternate seconds so
+      // a scope on the transmitter output shows LF polarity end to end.
+      const sign =
+        invert && (Math.floor(testSamples / this.outRate) & 1) === 1 ? -1 : 1;
+      testSamples += 1;
+      const out = (apre > ceil ? (pre > 0 ? ceil : -ceil) : pre) * sign;
       comp[i] = out;
       if (apre > ceil) clip++;
       // BS.412 measures the transmitted multiplex, so accumulate the composite
@@ -956,6 +1359,7 @@ export class MpxGenerator {
     }
     this.totalSamples += clen;
     this.accumulateMpxPower(sq, clen);
+    this.trackFastPower(sq / Math.max(1, clen));
 
     this.phi = phi;
     this.psi = psi;
@@ -967,6 +1371,64 @@ export class MpxGenerator {
     this.clipSamples = clip;
     this.overSamples = over;
     return comp.subarray(0, clen);
+  }
+
+  /** Configured BS.412 limit, clamped to a sane range (dBr). */
+  private powerLimitConfig(): { on: boolean; limitDbr: number } {
+    const cfg = this.fm.mpx.powerLimit;
+    const limit = Number.isFinite(cfg?.limitDbr)
+      ? Math.max(-6, Math.min(9, cfg?.limitDbr as number))
+      : 0;
+    return { on: cfg?.on === true, limitDbr: limit };
+  }
+
+  /**
+   * ITU-R BS.412 multiplex-power limiter.
+   *
+   * Power is averaged over ≈8 s (an EWMA over 100 ms composite energies):
+   * long enough to ignore programme peaks, short enough to act inside a song.
+   * The gain is applied to the L/R terms only — the 19 kHz pilot and the RDS
+   * subcarrier keep their deviation, so receivers stay locked and the stereo
+   * image does not tilt while the total power falls. Attack ≈1.2 dB/s and
+   * release ≈0.25 dB/s, because the clause's own metric is a 60 s integral: a
+   * controller that slammed transients would pump for nothing.
+   */
+  private applyPowerLimit(): void {
+    const cfg = this.powerLimitConfig();
+    const step = this.powerBlockSeconds;
+    if (!cfg.on) {
+      // Back to unity gently; a hard release would be an audible swell.
+      this.powerReductionDb = Math.max(0, this.powerReductionDb - 0.25 * step);
+    } else {
+      // Aim a quarter-decibel under the line: the clause is a maximum, and a
+      // controller that settles exactly on it is over half the time.
+      const target = cfg.limitDbr - 0.25;
+      const average = mpxPowerDbr(this.fastMeanSquare);
+      // Attack on the slow average, but never past the moment the feed itself
+      // is already at target: the 8 s smoothing lags, and integrating through
+      // that lag overshot by 8 dB before releasing.
+      if (average > target + 0.1 && this.lastBlockDbr > target) {
+        this.powerReductionDb = Math.min(20, this.powerReductionDb + 1.2 * step);
+      } else if (average < target - 1 && this.lastBlockDbr < target - 1) {
+        this.powerReductionDb = Math.max(0, this.powerReductionDb - 0.25 * step);
+      }
+    }
+    this.powerGain = Math.pow(10, -this.powerReductionDb / 20);
+  }
+
+  /** ≈2 s EWMA of programme energy — the crest sensor for the adaptive drive. */
+  private trackAudioDensity(meanSquare: number): void {
+    if (!Number.isFinite(meanSquare) || meanSquare < 0) return;
+    const alpha = Math.min(0.5, this.powerBlockSeconds / 2);
+    this.audioMs += (meanSquare - this.audioMs) * alpha;
+  }
+
+  /** ≈8 s EWMA of composite mean square, the limiter's control input. */
+  private trackFastPower(meanSquare: number): void {
+    if (!Number.isFinite(meanSquare) || meanSquare < 0) return;
+    this.lastBlockDbr = mpxPowerDbr(meanSquare);
+    const alpha = Math.min(0.5, this.powerBlockSeconds / 8);
+    this.fastMeanSquare += (meanSquare - this.fastMeanSquare) * alpha;
   }
 
   /**
@@ -985,7 +1447,7 @@ export class MpxGenerator {
     this.mpxWindowN += this.mpxBlockN;
     this.mpxBlockSum = 0;
     this.mpxBlockN = 0;
-    while (this.mpxBlocks.length > this.mpxMaxBlocks) {
+    while (this.mpxWindowN > this.mpxMaxSamples && this.mpxBlocks.length > 1) {
       const dropped = this.mpxBlocks.shift();
       if (dropped) {
         this.mpxWindowSum -= dropped.sum;
@@ -1004,6 +1466,7 @@ export class MpxGenerator {
 
   /** Take the metering tick and reset the window accumulators. */
   takeStats(): MpxTickStats {
+    const powerCfg = this.powerLimitConfig();
     const modPct = this.maxPre * 100;
     this.peakHold = Math.max(modPct, this.peakHold * 0.88);
     const overRatio = this.overSamples / Math.max(1, this.totalSamples);
@@ -1030,9 +1493,16 @@ export class MpxGenerator {
       rdsGroups: this.rdsBits.groups - this.rdsGroupsAtStats,
       pilotOn: this.fm.mpx.on && this.fm.mpx.pilotPct > 0,
       rdsOn: this.fm.mpx.on && this.fm.mpx.rdsPct > 0,
+      powerLimitOn: powerCfg.on,
+      powerLimitDbr: powerCfg.limitDbr,
+      powerLimitedDb: this.powerReductionDb,
+      fastPowerDbr: mpxPowerDbr(this.fastMeanSquare),
+      clipDriveDb: 20 * Math.log10(Math.max(1e-9, this.drive)),
+      autoClipDb: this.autoDriveDb,
       components: {
-        mainPct: 90 * this.maxM,
-        subPct: 90 * this.maxS,
+        // The deviation meters read what leaves the generator, power gain and all.
+        mainPct: 90 * this.maxM * this.powerGain,
+        subPct: 90 * this.maxS * this.powerGain,
         pilotPct: this.fm.mpx.on ? this.fm.mpx.pilotPct : 0,
         rdsPct: this.fm.mpx.on ? this.fm.mpx.rdsPct : 0,
         scaPct: this.fm.mpx.on ? this.fm.mpx.scaPct : 0,

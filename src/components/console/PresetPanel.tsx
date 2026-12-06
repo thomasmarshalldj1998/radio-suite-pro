@@ -8,6 +8,7 @@ import {
   BUILTIN_PRESETS,
   coerceParams,
   formatHz,
+  presetSafeParams,
   type BuiltinPreset,
   type ProcessorParams,
 } from "@/lib/audio/params";
@@ -326,7 +327,8 @@ export function PresetPanel({
       await savePreset({
         name: trimmed,
         description: description.trim() || undefined,
-        params,
+        // The monitor patch point is the operator's, not the preset's.
+        params: presetSafeParams(params),
       });
       await pushLog({
         kind: "preset",
@@ -373,7 +375,7 @@ export function PresetPanel({
       await savePreset({
         name: candidate,
         description: desc || undefined,
-        params: p,
+        params: presetSafeParams(p),
       });
       toast.success(`Duplicated as “${candidate}”`);
     } catch (err) {
@@ -530,7 +532,7 @@ export function PresetPanel({
           name: unique,
           description:
             typeof src.description === "string" ? src.description : undefined,
-          params: coerceParams(src.params),
+          params: presetSafeParams(coerceParams(src.params)),
         });
         added++;
       }

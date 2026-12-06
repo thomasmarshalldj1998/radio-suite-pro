@@ -35,7 +35,7 @@ import {
   subscribeAlarms,
   type AlarmKind,
 } from "@/lib/audio/alarms";
-import { getEngine } from "@/lib/audio/engine";
+import { getEngine, signalModeLabel } from "@/lib/audio/engine";
 import { getFm, stopFm, syncFm } from "@/lib/audio/fm";
 import { getOutputs, isConfigured } from "@/lib/audio/outputs";
 import {
@@ -49,6 +49,7 @@ import {
   DEFAULT_PARAMS,
   cloneParams,
   coerceParams,
+  withSessionState,
   type ProcessorParams,
 } from "@/lib/audio/params";
 import { sampleLoudness, sampleMpxPower } from "@/lib/audio/compliance";
@@ -633,9 +634,7 @@ export default function Dashboard() {
           : engine.sourceKind === "file"
             ? engine.fileName || "File"
             : engine.generatorOn
-              ? engine.signalMode === "tone"
-                ? "1 kHz tone"
-                : "Pink noise"
+              ? signalModeLabel(engine.signalMode)
               : "Signal generator";
       const outs = getOutputs();
       const cfgIdx = outs.slots.findIndex(isConfigured);
@@ -851,9 +850,10 @@ export default function Dashboard() {
 
   const applyPreset = useCallback((p: ProcessorParams, name: string) => {
     const coerced = coerceParams(p);
-    // The on-air delay is transmission state, not tone: a preset (or a
-    // daypart switch) must never take the profanity delay off air.
-    const next = { ...coerced, delay: paramsRef.current.delay };
+    // The on-air delay and the monitor patch point are session state, not
+    // tone: a preset (or a daypart switch) must never take the profanity
+    // delay off air or change what the operator is hearing.
+    const next = withSessionState(coerced, paramsRef.current);
     setParams(next);
     setActivePreset(name);
     setBaseline({ params: cloneParams(next), name });

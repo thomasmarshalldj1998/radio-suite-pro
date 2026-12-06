@@ -46,7 +46,7 @@ import {
   type EngineHealth,
   type HealthFacts,
 } from "./health";
-import type { ProcessorParams } from "./params";
+import type { MonitorSource, ProcessorParams } from "./params";
 import {
   DEFAULT_CLIPPER,
   DEFAULT_PARAMS,
@@ -58,15 +58,22 @@ import {
   limiterClipper,
   limiterEngine,
   limiterProgram,
+  monitorCalibration,
 } from "./params";
 import {
   LIMITER_WORKLET_NAME,
   limiterWorkletSource,
 } from "./limiter";
 import {
+  DECLIP_DELAY,
   DECLIP_WORKLET_NAME,
   declipWorkletSource,
 } from "./declip";
+import {
+  LATENCY_PROBE_NAME,
+  latencyProbeWorkletSource,
+  type ProbeReading,
+} from "./latency-probe";
 import { createSpscRing, type SpscRing } from "./spsc-ring";
 import {
   DEVICE_RAMP_MS,
@@ -137,7 +144,25 @@ import {
 export type { AudioDevice } from "./devices";
 
 export type SourceKind = "signal" | "mic" | "file";
-export type SignalMode = "tone" | "pink";
+export type SignalMode = "tone" | "pink" | "square" | "sweep";
+
+/**
+ * Plain-English name for the alignment generator, shared by every surface that
+ * reports which mode is running, so a new mode cannot read as "pink noise" in
+ * one panel and correctly in another.
+ */
+export function signalModeLabel(mode: SignalMode): string {
+  switch (mode) {
+    case "tone":
+      return "1 kHz tone";
+    case "square":
+      return "1 kHz square";
+    case "sweep":
+      return "20 Hz–20 kHz sweep";
+    default:
+      return "Pink noise";
+  }
+}
 export type MicStatus = "idle" | "arming" | "on" | "error";
 
 /**
@@ -557,6 +582,61 @@ const stopStream = (stream: MediaStream) => {
 const waitMs = (ms: number) =>
   new Promise<void>((resolve) => globalThis.setTimeout(resolve, ms));
 
+/**
+ * Every sample the monitor feed spends between the input and the speaker,
+ * split into the parts that can be named. `bufferMs` and `outputMs` are
+ * measured by the browser; the chain parts are read from the nodes that are
+ * actually in circuit (see `AudioEngine.monitorLatencyBudget`).
+ */
+export interface MonitorLatencyBudget {
+  sampleRate: number;
+  /** Frames in the render quantum the device granted. */
+  quantum: number;
+  /** Samples the declipper's fixed delay line holds (0 = no worklet). */
+  declipSamples: number;
+  /** Samples the lookahead limiter holds (0 = the worklet is not audible). */
+  limiterSamples: number;
+  declipMs: number;
+  limiterMs: number;
+  /** Deliberate on-air delay, ms (0 when bypassed). */
+  airDelayMs: number;
+  /** Browser-reported render buffer, ms. */
+  bufferMs: number;
+  /** Browser-reported device output queue, ms. */
+  outputMs: number;
+  /** Everything between the input tap and the monitor tap, ms. */
+  chainMs: number;
+  /** chain + buffer + output, ms. */
+  totalMs: number;
+  /** Stages in circuit whose delay the platform does not report. */
+  unreported: string[];
+}
+
+/** A live probe of the chain: measured samples, reported device, sum. */
+export interface MonitorLatencyMeasurement {
+  chainSamples: number;
+  chainMs: number;
+  deviceMs: number;
+  totalMs: number;
+  /** Mean normalised correlation of the readings that made the median. */
+  confidence: number;
+  sampleRate: number;
+  /** Every accepted reading, samples — the spread shows the lock was stable. */
+  readings: number[];
+}
+
+export type MonitorLatencyResult =
+  | { ok: true; measurement: MonitorLatencyMeasurement }
+  | { ok: false; reason: string };
+
+const median = (values: number[]): number => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
 export class AudioEngine {
   ctx: AudioContext | null = null;
   powered = false;
@@ -679,6 +759,12 @@ export class AudioEngine {
   // failover: primary crossfade gain + standby media element into the chain
   private srcGain!: GainNode;
   private backupGain!: GainNode;
+  /* ── azimuth alignment (input channel timing) ── */
+  private alignRouteIn!: GainNode;
+  private alignSplit!: ChannelSplitterNode;
+  private alignDelayL!: DelayNode;
+  private alignDelayR!: DelayNode;
+  private alignMerge!: ChannelMergerNode;
   /* ── on-air delay (profanity delay) ── */
   private delayIn!: GainNode;
   private delayDry!: GainNode;
@@ -969,6 +1055,19 @@ export class AudioEngine {
   private tiltLo!: BiquadFilterNode;
   private tiltHi!: BiquadFilterNode;
   private monitorGain!: GainNode;
+  /**
+   * Speaker calibration (monitor bus only): room EQ → loudness contour →
+   * fader → protection ceiling. Flat bands and protection off are bypasses.
+   */
+  private monCalLow!: BiquadFilterNode;
+  private monCalMid!: BiquadFilterNode;
+  private monCalHigh!: BiquadFilterNode;
+  private monLoudLow!: BiquadFilterNode;
+  private monLoudHigh!: BiquadFilterNode;
+  private monProtect!: WaveShaperNode;
+  private monProtectDry!: GainNode;
+  private monProtectWet!: GainNode;
+  private monOut!: GainNode;
   /** Web/HD delivery bus: trim → channel matrix → capture tap / stream. */
   private webGain!: GainNode;
   private webMatrix: ChannelMatrix | null = null;
@@ -991,6 +1090,21 @@ export class AudioEngine {
   private monitorMuted = false;
   private streamGain!: GainNode;
   private streamDest!: MediaStreamAudioDestinationNode;
+  /**
+   * Monitor patch points. Both feeds are always connected through their own
+   * gain, so choosing what the headphones audition is a crossfade — never a
+   * rewire, never a rebuild, and never something the stream can hear.
+   */
+  private monTapProgram!: GainNode;
+  private monTapStream!: GainNode;
+  private monitorSource: MonitorSource = "program";
+  /** Samples of lookahead the audible limiter path holds (0 = none). */
+  private limiterLookaheadSamples = 0;
+  /** Last live probe, kept for the panel to keep showing. */
+  private lastProbe: MonitorLatencyMeasurement | null = null;
+  private probeReady = false;
+  /** Keeps the 20 Hz–20 kHz alignment sweep running; null in every other mode. */
+  private sweepTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
   // analysers
   private inAnalyserL!: AnalyserNode;
@@ -1679,8 +1793,23 @@ export class AudioEngine {
     }
     this.delayIn.connect(this.delayDry);
     this.delayDry.connect(this.inputGain);
-    this.srcGain.connect(this.delayIn);
-    this.backupGain.connect(this.delayIn);
+    // ── azimuth alignment ──
+    // One channel can be delayed against the other to correct a spaced mic
+    // pair or a playout feed whose channels are skewed. At 0 ms both delays
+    // are exactly zero, so a station that never uses this pays no latency.
+    this.alignRouteIn = g(1);
+    this.alignSplit = ctx.createChannelSplitter(2);
+    this.alignDelayL = ctx.createDelay(0.01);
+    this.alignDelayR = ctx.createDelay(0.01);
+    this.alignMerge = ctx.createChannelMerger(2);
+    this.srcGain.connect(this.alignRouteIn);
+    this.backupGain.connect(this.alignRouteIn);
+    this.alignRouteIn.connect(this.alignSplit);
+    this.alignSplit.connect(this.alignDelayL, 0);
+    this.alignSplit.connect(this.alignDelayR, 1);
+    this.alignDelayL.connect(this.alignMerge, 0, 0);
+    this.alignDelayR.connect(this.alignMerge, 0, 1);
+    this.alignMerge.connect(this.delayIn);
     // pre-gate detector so a closed gate still hears program return
     this.gateAnalyser = ctx.createAnalyser();
     this.gateAnalyser.fftSize = 2048;
@@ -2415,10 +2544,16 @@ export class AudioEngine {
     wMerge.connect(this.tiltLo);
 
     // ── monitor check matrix: mono fold-down + per-channel polarity ──
-    // Monitoring only: the encoder send taps duckGain upstream, so a check
-    // can never leak into the stream.
+    // Monitoring only: the encoder send is a parallel tap, so a check can
+    // never leak into the stream. The monitor itself can audition either the
+    // post-master programme bus or the exact encoder feed (the "stream"
+    // patch point) — one gain each, crossfaded, so the choice is click-free.
     this.monitorGain = g(dbToGain(-6));
-    this.duckGain.connect(this.monitorMute);
+    this.monTapProgram = g(this.monitorSource === "stream" ? 0 : 1);
+    this.monTapStream = g(this.monitorSource === "stream" ? 1 : 0);
+    this.duckGain.connect(this.monTapProgram);
+    this.monTapProgram.connect(this.monitorMute);
+    this.monTapStream.connect(this.monitorMute);
     const monSplit = ctx.createChannelSplitter(2);
     const monMerge = ctx.createChannelMerger(2);
     this.monL = g(1);
@@ -2437,17 +2572,55 @@ export class AudioEngine {
     monoR.connect(this.monMono);
     this.monMono.connect(monMerge, 0, 0);
     this.monMono.connect(monMerge, 0, 1);
-    monMerge.connect(this.monitorGain);
-    this.monitorGain.connect(ctx.destination);
+    // ── speaker calibration ──
+    // Room EQ (low shelf · peaking · high shelf), the equal-loudness contour
+    // and the protection ceiling all live on the monitor bus only, after the
+    // encoder send has been tapped: none of it can reach the stream or the FM
+    // composite. Flat bands and the dry protection leg are a true bypass, so
+    // an uncalibrated audition is the chain's own samples.
+    this.monCalLow = ctx.createBiquadFilter();
+    this.monCalLow.type = "lowshelf";
+    this.monCalLow.frequency.value = 120;
+    this.monCalMid = ctx.createBiquadFilter();
+    this.monCalMid.type = "peaking";
+    this.monCalMid.frequency.value = 1000;
+    this.monCalMid.Q.value = 1;
+    this.monCalHigh = ctx.createBiquadFilter();
+    this.monCalHigh.type = "highshelf";
+    this.monCalHigh.frequency.value = 6000;
+    this.monLoudLow = ctx.createBiquadFilter();
+    this.monLoudLow.type = "lowshelf";
+    this.monLoudLow.frequency.value = 120;
+    this.monLoudHigh = ctx.createBiquadFilter();
+    this.monLoudHigh.type = "highshelf";
+    this.monLoudHigh.frequency.value = 6000;
+    this.monProtect = ctx.createWaveShaper();
+    this.monProtect.oversample = "2x";
+    this.monProtect.curve = AudioEngine.monitorGuardCurve();
+    this.monProtectDry = g(1);
+    this.monProtectWet = g(0);
+    this.monOut = g(1);
+    monMerge.connect(this.monCalLow);
+    this.monCalLow.connect(this.monCalMid);
+    this.monCalMid.connect(this.monCalHigh);
+    this.monCalHigh.connect(this.monLoudLow);
+    this.monLoudLow.connect(this.monLoudHigh);
+    this.monLoudHigh.connect(this.monitorGain);
+    this.monitorGain.connect(this.monProtectDry);
+    this.monitorGain.connect(this.monProtect);
+    this.monProtect.connect(this.monProtectWet);
+    this.monProtectDry.connect(this.monOut);
+    this.monProtectWet.connect(this.monOut);
+    this.monOut.connect(ctx.destination);
 
-    // Monitor bus meter: post gain and post mute, so the readout is what the
-    // speaker actually receives rather than what the chain produced.
+    // Monitor bus meter: post gain, mute and protection, so the readout is
+    // what the speaker actually receives rather than what the chain produced.
     const monOutSplit = ctx.createChannelSplitter(2);
     this.monAnalyserL = ctx.createAnalyser();
     this.monAnalyserR = ctx.createAnalyser();
     this.monAnalyserL.fftSize = 2048;
     this.monAnalyserR.fftSize = 2048;
-    this.monitorGain.connect(monOutSplit);
+    this.monOut.connect(monOutSplit);
     monOutSplit.connect(this.monAnalyserL, 0);
     monOutSplit.connect(this.monAnalyserR, 1);
     this.monBufL = new Float32Array(this.monAnalyserL.fftSize);
@@ -2473,6 +2646,10 @@ export class AudioEngine {
     this.streamDest = ctx.createMediaStreamDestination();
     this.webMatrix.merge.connect(this.streamGain);
     this.streamGain.connect(this.streamDest);
+    // The stream patch point: the very samples the encoder is handed. Tapping
+    // here (not the programme bus) is what makes the audition identical to
+    // the physical stream, including the TX feed picker and Web/HD trim.
+    this.streamGain.connect(this.monTapStream);
 
     // Delivery-bus meter, after trim and channel format.
     const webSplit = ctx.createChannelSplitter(2);
@@ -2572,6 +2749,12 @@ export class AudioEngine {
   private applyChain(params: ProcessorParams) {
     const ctx = this.ctx;
     if (!ctx) return;
+    // A preset carries the monitor patch point; a save that predates it leaves
+    // whatever the operator picked this session in place.
+    const monSource = params.monitor?.source;
+    if (monSource === "program" || monSource === "stream") {
+      this.monitorSource = monSource;
+    }
     const set = (key: string, param: AudioParam | undefined, value: number, tc?: number) =>
       this.setNum(key, param, value, tc);
     const setHz = (key: string, param: AudioParam | undefined, value: number, tc?: number) =>
@@ -2588,6 +2771,9 @@ export class AudioEngine {
         ? 0
         : params.inputGainDb + (calibration.on ? calibration.offsetDb : 0);
     set("input", this.inputGain.gain, dbToGain(preampDb));
+
+    // ── azimuth alignment (input channel timing) ──
+    this.applyAlign();
 
     // ── on-air broadcast delay ──
     this.applyAirDelay(params.delay);
@@ -2652,16 +2838,29 @@ export class AudioEngine {
     const dcHz = dcHighpassHz(adv.restoration.dc);
     this.dcHpf.type = dcHz > 0 ? "highpass" : "allpass";
     setHz("rest.dc", this.dcHpf.frequency, dcHz > 0 ? dcHz : 30);
-    const mains = mainsNotchHz(adv.restoration.interference);
+    // Hum: two independent sources drive the same mains-locked notch chain —
+    // the restoration interference panel (mains select + all harmonics) and
+    // the dehummer module (mains select + harmonic count + depth). They meet
+    // on the same nodes, so either engages the stage with no graph rebuild
+    // and no change in latency.
+    const hum = params.psy.dehummer;
+    const advMains = mainsNotchHz(adv.restoration.interference);
+    const mains = hum.on ? hum.freqHz : advMains;
+    const humDepth = hum.on ? Math.min(1, Math.max(0, hum.depth / 100)) : 0;
+    const humQ = hum.on ? 12 + humDepth * 28 : 20;
     this.mainsNotch.type = mains > 0 ? "notch" : "allpass";
     setHz("rest.mains", this.mainsNotch.frequency, mains || 50);
-    // Hum harmonics: a mains-locked notch at 2f and 3f. They stay in the
-    // graph as allpass sections when the module (or just the harmonics) is
-    // off, so engaging them never rebuilds the chain.
-    const humHarmonics = mains > 0 && adv.restoration.interference.harmonics;
+    set("rest.mains.q", this.mainsNotch.Q, humQ);
+    const humMax = hum.on
+      ? Math.max(0, Math.min(8, Math.round(hum.harmonics)))
+      : adv.restoration.interference.harmonics
+        ? 8
+        : 1;
     this.mainsHarmonics.forEach((notch, i) => {
-      notch.type = humHarmonics ? "notch" : "allpass";
+      const active = mains > 0 && i + 2 <= humMax;
+      notch.type = active ? "notch" : "allpass";
       setHz(`rest.mains${i + 2}`, notch.frequency, mains ? mains * (i + 2) : 50 * (i + 2));
+      set(`rest.mains${i + 2}.q`, notch.Q, humQ);
     });
     const rest = adv.restoration.harmonics;
     set("rest.harm", this.restHarmWet.gain, rest.on ? (rest.mix / 100) * 0.4 : 0, 0.02);
@@ -2860,6 +3059,11 @@ export class AudioEngine {
     this.crossfade("lim.engine", this.limWorklet, this.limNative, useWorklet);
     if (this.workletLimiter) {
       const lookaheadMs = Math.min(10, Math.max(0.5, params.limiter.attackMs));
+      // The kernel delays the programme by exactly this window — but only the
+      // audible branch counts, so a native-engine choice holds no samples.
+      this.limiterLookaheadSamples = useWorklet
+        ? Math.round((lookaheadMs / 1000) * ctx.sampleRate)
+        : 0;
       const holdMs = Math.min(200, Math.max(0, params.limiter.holdMs ?? 0));
       const key = `${params.limiter.ceilingDb}|${params.limiter.releaseMs}|${holdMs}|${lookaheadMs}`;
       if (key !== this.workletConfig) {
@@ -2971,8 +3175,15 @@ export class AudioEngine {
     // M/S matrix trim (psy.msTrim): mid/side balance plus a side HPF, so the
     // side channel can be cleaned of low-end build-up without touching mid.
     const ms = params.psy.msTrim;
-    set("ms.mid", this.midTrim?.gain, ms.on ? dbToGain(ms.midDb) : 1);
-    set("ms.side", this.sideTrim?.gain, ms.on ? dbToGain(ms.sideDb) : 1);
+    // Crosstalk (L→R / R→L bleed) is exactly a mid lift and a side cut, so it
+    // rides the existing M/S trim gains instead of adding a four-way cross
+    // matrix — same sum at the matrix output, no extra nodes, no latency.
+    const xt = params.psy.xtalk;
+    const bleed = xt.on
+      ? dbToGain(Math.max(-60, Math.min(0, (xt.lrDb + xt.rlDb) / 2)))
+      : 0;
+    set("ms.mid", this.midTrim?.gain, (ms.on ? dbToGain(ms.midDb) : 1) * (1 + bleed));
+    set("ms.side", this.sideTrim?.gain, (ms.on ? dbToGain(ms.sideDb) : 1) * (1 - bleed));
     setHz("ms.hpf", this.sideHpf?.frequency, Math.min(1000, Math.max(20, ms.sideHpfHz)));
     this.crossfade("ms.hpf", this.sideHpfWet, this.sideHpfDry, ms.on);
     // low-end mono: 0 = off, otherwise fold side-bass below the crossover
@@ -3070,6 +3281,196 @@ export class AudioEngine {
   }
 
   /**
+   * Where the monitor's latency actually goes.
+   *
+   * `baseLatency` and `outputLatency` are measured by the browser, but the
+   * graph between them is not. This chain spends samples there on purpose:
+   * the declipper holds `DECLIP_DELAY` whether engaged or not (a stage that
+   * changed latency when toggled would pitch-shift the programme), and the
+   * lookahead limiter holds its attack window. Quoting only base + output
+   * would under-report the feed the operator is hearing, so the budget names
+   * each part from the nodes in circuit and flags the stages the platform
+   * cannot describe.
+   */
+  get monitorLatencyBudget(): MonitorLatencyBudget {
+    const ctx = this.ctx;
+    const rate = ctx?.sampleRate || 48000;
+    const declipSamples = this.declipNode ? DECLIP_DELAY : 0;
+    const limiterSamples = this.workletLimiter
+      ? this.limiterLookaheadSamples
+      : 0;
+    const declipMs = (declipSamples / rate) * 1000;
+    const limiterMs = (limiterSamples / rate) * 1000;
+    const airDelayMs = this.delayEnabled ? this.delaySeconds * 1000 : 0;
+    const bufferMs = (ctx?.baseLatency ?? 0) * 1000;
+    const outputMs = (ctx?.outputLatency ?? 0) * 1000;
+    const chainMs = declipMs + limiterMs + airDelayMs;
+    const unreported = ["native dynamics stages"];
+    if (this.params?.limiter?.on && this.params.limiter.truePeakOn !== false) {
+      unreported.push("true-peak guard oversampling");
+    }
+    return {
+      sampleRate: rate,
+      quantum: Math.round((ctx?.baseLatency ?? 0) * rate),
+      declipSamples,
+      limiterSamples,
+      declipMs,
+      limiterMs,
+      airDelayMs,
+      bufferMs,
+      outputMs,
+      chainMs,
+      totalMs: chainMs + bufferMs + outputMs,
+      unreported,
+    };
+  }
+
+  /** The last probe measurement, so reopening the panel need not re-probe. */
+  get monitorLatencyProbe(): MonitorLatencyMeasurement | null {
+    return this.lastProbe;
+  }
+
+  /** Register the probe on the audio thread (once per context). */
+  private async loadLatencyProbe(ctx: AudioContext): Promise<void> {
+    if (this.probeReady || !ctx.audioWorklet) return;
+    let url = "";
+    try {
+      url = URL.createObjectURL(
+        new Blob([latencyProbeWorkletSource()], { type: "text/javascript" }),
+      );
+      await ctx.audioWorklet.addModule(url);
+      this.probeReady = true;
+    } catch {
+      this.probeReady = false;
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
+  }
+
+  /**
+   * Measure the monitor feed's real chain delay, in samples.
+   *
+   * Correlates the programme before the chain against the monitor tap after
+   * it, on the audio thread. Nothing is injected, so this is safe to run on
+   * air. The result is the graph's own delay; the device's render buffer and
+   * output queue are added from the context's measured values.
+   */
+  async measureMonitorLatency(timeoutMs = 4000): Promise<MonitorLatencyResult> {
+    const ctx = this.ctx;
+    if (!ctx || !this.graphReady || !this.powered) {
+      return { ok: false, reason: "The engine is not running." };
+    }
+    if (ctx.state !== "running") {
+      return { ok: false, reason: "The audio context is suspended." };
+    }
+    if (this.delayEnabled) {
+      return {
+        ok: false,
+        reason:
+          "The on-air delay is engaged — a correlation cannot span seconds. Bypass it to measure the chain.",
+      };
+    }
+    if (!this.monTapProgram || !this.monTapStream || !this.sourceBus) {
+      return { ok: false, reason: "The monitor patch points are not built yet." };
+    }
+    await this.loadLatencyProbe(ctx);
+    if (!this.probeReady) {
+      return {
+        ok: false,
+        reason: "This browser has no AudioWorklet, so the chain cannot be probed.",
+      };
+    }
+
+    let node: AudioWorkletNode;
+    try {
+      node = new AudioWorkletNode(ctx, LATENCY_PROBE_NAME, {
+        numberOfInputs: 2,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+        channelCount: 2,
+        channelCountMode: "explicit",
+        channelInterpretation: "speakers",
+      });
+    } catch {
+      return { ok: false, reason: "The probe node could not be created." };
+    }
+
+    // The tap under test is the one the monitor is actually hearing.
+    const tap =
+      this.monitorSource === "stream" ? this.monTapStream : this.monTapProgram;
+    const readings: ProbeReading[] = [];
+    const settled = new Promise<number | null>((resolve) => {
+      const timer = globalThis.setTimeout(
+        () => resolve(null),
+        Math.max(500, timeoutMs),
+      );
+      node.port.onmessage = (event: MessageEvent) => {
+        const data = event.data as ProbeReading | null;
+        if (!data || !Number.isFinite(data.lag)) return;
+        if (data.confidence < 0.6) return;
+        readings.push(data);
+        if (readings.length >= 7) {
+          globalThis.clearTimeout(timer);
+          resolve(median(readings.map((r) => r.lag)));
+        }
+      };
+    });
+
+    // The probe's own output is silent; the sink only keeps it pulled.
+    const sink = ctx.createGain();
+    sink.gain.value = 0;
+    this.sourceBus.connect(node, 0, 0);
+    tap.connect(node, 0, 1);
+    node.connect(sink);
+    sink.connect(ctx.destination);
+    try {
+      const lag = await settled;
+      if (lag == null) {
+        return {
+          ok: false,
+          reason:
+            "No lock — the programme is too quiet or too decorrelated to correlate. Try music or the pink generator.",
+        };
+      }
+      const rate = ctx.sampleRate;
+      const deviceMs =
+        ((ctx.baseLatency ?? 0) + (ctx.outputLatency ?? 0)) * 1000;
+      const confidence =
+        readings.reduce((sum, r) => sum + r.confidence, 0) / readings.length;
+      const chainMs = (lag / rate) * 1000;
+      const measurement: MonitorLatencyMeasurement = {
+        chainSamples: lag,
+        chainMs,
+        deviceMs,
+        totalMs: chainMs + deviceMs,
+        confidence,
+        sampleRate: rate,
+        readings: readings.map((r) => r.lag),
+      };
+      this.lastProbe = measurement;
+      return { ok: true, measurement };
+    } finally {
+      // A probe is a listener, never part of the signal path: drop it whole.
+      try {
+        this.sourceBus.disconnect(node);
+      } catch {
+        /* already gone */
+      }
+      try {
+        tap.disconnect(node);
+      } catch {
+        /* already gone */
+      }
+      try {
+        node.disconnect();
+      } catch {
+        /* already gone */
+      }
+      node.port.onmessage = null;
+    }
+  }
+
+  /**
    * The complete audio I/O state for the panel. Actual values are read from
    * the context; the config is what the operator asked for.
    */
@@ -3124,6 +3525,18 @@ export class AudioEngine {
 
   private applyMonitorGain() {
     this.setNum(
+      "mon.src.program",
+      this.monTapProgram?.gain,
+      this.monitorSource === "stream" ? 0 : 1,
+      0.015,
+    );
+    this.setNum(
+      "mon.src.stream",
+      this.monTapStream?.gain,
+      this.monitorSource === "stream" ? 1 : 0,
+      0.015,
+    );
+    this.setNum(
       "monitor",
       this.monitorGain?.gain,
       this.monitorMuted || this.handoffMuted
@@ -3135,6 +3548,52 @@ export class AudioEngine {
     this.setNum("mon.mono", this.monMono?.gain, mon?.mono ? 1 : 0, 0.01);
     this.setNum("mon.l", this.monL?.gain, mon?.mono ? 0 : mon?.invertL ? -1 : 1, 0.01);
     this.setNum("mon.r", this.monR?.gain, mon?.mono ? 0 : mon?.invertR ? -1 : 1, 0.01);
+    this.applyMonitorCalibration();
+  }
+
+  /**
+   * Speaker calibration: room EQ, volume loudness and the protection ceiling.
+   *
+   * The loudness contour follows the monitor fader: at −20 dB it is out of
+   * circuit, and it reaches its full +8 dB low / +4 dB high lift 40 dB below
+   * that, where the ear needs it. Protection is a wet/dry crossfade so the
+   * off state is the chain's own samples, not a flat-looking nonlinearity.
+   */
+  private applyMonitorCalibration() {
+    const cal = monitorCalibration(this.params);
+    const on = cal.on;
+    this.setNum("mon.cal.lo", this.monCalLow?.gain, on ? cal.lowDb : 0, 0.02);
+    this.setNum("mon.cal.mid", this.monCalMid?.gain, on ? cal.midDb : 0, 0.02);
+    this.setNum("mon.cal.hi", this.monCalHigh?.gain, on ? cal.highDb : 0, 0.02);
+    const volume = this.params?.monitorDb ?? -6;
+    const lift =
+      on && cal.loudness
+        ? Math.max(0, Math.min(1, (-20 - volume) / 40))
+        : 0;
+    this.setNum("mon.loud.lo", this.monLoudLow?.gain, lift * 8, 0.02);
+    this.setNum("mon.loud.hi", this.monLoudHigh?.gain, lift * 4, 0.02);
+    this.setNum("mon.prot.dry", this.monProtectDry?.gain, cal.protect ? 0 : 1, 0.02);
+    this.setNum("mon.prot.wet", this.monProtectWet?.gain, cal.protect ? 1 : 0, 0.02);
+  }
+
+  /**
+   * Soft ceiling for the monitor protection limiter: unity to −1 dBFS, then a
+   * tanh knee that never lets the speaker see more than full scale.
+   */
+  private static monitorGuardCurve(): Float32Array<ArrayBuffer> {
+    const n = 2049;
+    const ceiling = 0.891; // −1 dBFS
+    const curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const x = (i / (n - 1)) * 2 - 1;
+      const a = Math.abs(x);
+      curve[i] =
+        a <= ceiling
+          ? x
+          : Math.sign(x) *
+            (ceiling + (1 - ceiling) * Math.tanh((a - ceiling) / (1 - ceiling)));
+    }
+    return curve;
   }
 
   /**
@@ -3203,6 +3662,25 @@ export class AudioEngine {
    * a click. Any rebuild in flight is abandoned first: a tap whose delay time
    * is being automated must not be re-ramped underneath itself.
    */
+  /**
+   * Azimuth correction: positive delays the right channel, negative the left,
+   * clamped to ±5 ms. Beyond that the two channels are different sources, not
+   * a mis-aligned pair, and the alignment would be papering over a routing
+   * fault instead of fixing one.
+   */
+  private applyAlign() {
+    const cfg = this.params?.align;
+    const on = cfg?.on === true;
+    const ms =
+      on && Number.isFinite(cfg?.delayMs)
+        ? Math.max(-5, Math.min(5, cfg?.delayMs as number))
+        : 0;
+    const left = ms < 0 ? -ms : 0;
+    const right = ms > 0 ? ms : 0;
+    this.setNum("align.l", this.alignDelayL?.delayTime, left / 1000);
+    this.setNum("align.r", this.alignDelayR?.delayTime, right / 1000);
+  }
+
   private applyAirDelay(cfg: { on: boolean; seconds: number }) {
     const ctx = this.ctx;
     if (!ctx || !this.graphReady || this.delayTaps.length < 2) return;
@@ -3431,6 +3909,19 @@ export class AudioEngine {
   setMonitorDb(db: number) {
     if (this.monitorMuted) return;
     this.setNum("monitor", this.monitorGain?.gain, dbToGain(db));
+    // The equal-loudness contour follows the fader, so it is recomputed here.
+    this.applyMonitorCalibration();
+  }
+
+  /**
+   * Choose what the headphones audition: the processed programme bus or the
+   * exact feed the stream encoder receives. The delivery path is untouched
+   * either way, so switching while on air cannot move the stream.
+   */
+  setMonitorSource(source: MonitorSource) {
+    this.monitorSource = source === "stream" ? "stream" : "program";
+    this.applyMonitorGain();
+    this.notify();
   }
 
   setMonitorMuted(muted: boolean) {
@@ -3461,10 +3952,12 @@ export class AudioEngine {
     gainDb: number;
     sink: string;
     sinkLabel: string;
+    source: MonitorSource;
   } {
     const gain = this.monitorGain?.gain.value;
     return {
       muted: this.monitorMuted,
+      source: this.monitorSource,
       gainDb:
         typeof gain === "number" && gain > 0
           ? 20 * Math.log10(Math.min(1e3, gain))
@@ -3639,6 +4132,55 @@ export class AudioEngine {
       return;
     }
 
+    if (this.signalMode === "square") {
+      // A square is the alignment signal a modulation monitor wants: its odd
+      // harmonics and flat peak make composite overshoot obvious at a glance.
+      const osc = ctx.createOscillator();
+      osc.type = "square";
+      osc.frequency.value = 1000;
+      const amp = ctx.createGain();
+      amp.gain.value = dbToGain(-18);
+      osc.connect(amp);
+      amp.connect(gain);
+      osc.start();
+      this.signalOsc = osc;
+      this.notify();
+      return;
+    }
+
+    if (this.signalMode === "sweep") {
+      // Slow sine sweep for lining up pre-emphasis, MPX deviation and the
+      // receiver's own filters. A Web Audio oscillator stops at Nyquist, so
+      // the top is the audible ceiling of this context, not 60 kHz.
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      const amp = ctx.createGain();
+      amp.gain.value = dbToGain(-18);
+      osc.connect(amp);
+      amp.connect(gain);
+      const top = Math.min(20000, Math.max(2000, ctx.sampleRate * 0.45));
+      const cycleSec = 5;
+      const sweep = () => {
+        const t0 = ctx.currentTime + 0.02;
+        const freq = osc.frequency;
+        if (typeof freq.cancelScheduledValues === "function") {
+          freq.cancelScheduledValues(t0);
+        }
+        freq.setValueAtTime(20, t0);
+        if (typeof freq.exponentialRampToValueAtTime === "function") {
+          freq.exponentialRampToValueAtTime(top, t0 + cycleSec);
+        } else {
+          freq.setValueAtTime(top, t0 + cycleSec);
+        }
+      };
+      sweep();
+      osc.start();
+      this.sweepTimer = globalThis.setInterval(sweep, cycleSec * 1000);
+      this.signalOsc = osc;
+      this.notify();
+      return;
+    }
+
     // looped stereo pink noise at −18 dBFS RMS — exercises every band. The
     // buffer is cached per sample rate: rebuilding it on every source switch
     // blocked the main thread for tens of milliseconds.
@@ -3684,6 +4226,10 @@ export class AudioEngine {
   }
 
   private stopSignal() {
+    if (this.sweepTimer !== null) {
+      globalThis.clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     if (!this.signalOsc) return;
     const osc = this.signalOsc;
     this.signalOsc = null;

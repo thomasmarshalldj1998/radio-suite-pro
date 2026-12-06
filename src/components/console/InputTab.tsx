@@ -8,7 +8,7 @@ import { SpectrumCanvas } from "@/components/console/Spectrum";
 import { VectorScope } from "@/components/console/VectorScope";
 import { StereoLevelMeter } from "@/components/console/Meters";
 import type { SignalMode } from "@/lib/audio/engine";
-import { getEngine, type MeterSnapshot } from "@/lib/audio/engine";
+import { getEngine, signalModeLabel, type MeterSnapshot } from "@/lib/audio/engine";
 import type { ProcessorParams } from "@/lib/audio/params";
 import { formatDb, formatHz } from "@/lib/audio/params";
 import { cn } from "@/lib/utils";
@@ -70,9 +70,7 @@ export function InputTab({
             : "No input armed"
       : engine.sourceKind === "signal"
         ? genOn
-          ? mode === "tone"
-            ? "1 kHz tone · −18 dBFS"
-            : "Pink noise · −18 dBFS"
+          ? `${signalModeLabel(mode)} · −18 dBFS`
           : "Generator off"
         : engine.fileName || "No file loaded";
 
@@ -122,8 +120,8 @@ export function InputTab({
       {/* ── test generator + dual-channel meters ── */}
       <ModuleCard
         className="xl:col-span-5"
-        title="Test generator"
-        subtitle="Reference tones · −18 dBFS · L/R input meters"
+        title="Alignment generator"
+        subtitle="Tone · square · sweep · −18 dBFS"
       >
         <div className="flex flex-wrap gap-2">
           {genBtn(
@@ -135,6 +133,16 @@ export function InputTab({
             "Pink −18 dBFS",
             source === "signal" && genOn && mode === "pink",
             () => setGen("pink"),
+          )}
+          {genBtn(
+            "Square 1 kHz",
+            source === "signal" && genOn && mode === "square",
+            () => setGen("square"),
+          )}
+          {genBtn(
+            "Sweep 20 Hz–20 kHz",
+            source === "signal" && genOn && mode === "sweep",
+            () => setGen("sweep"),
           )}
           {genBtn("Gen off", source === "signal" && !genOn, genOff)}
         </div>

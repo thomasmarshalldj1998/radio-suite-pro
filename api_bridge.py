@@ -9,6 +9,15 @@ actually reaches it. `/api/status/live` reports measured stream values; fields
 the bridge cannot measure (output loudness, true peak) are null rather than
 invented, and the console keeps using its own Web Audio meters for those.
 
+Automation is the second job. `/api/automation/event` publishes the broadcast
+vocabulary (track start/end, segue, cart, mic, duck, hard stop, news join,
+resume) onto the audio thread's lock-free event ring, `/api/automation/params`
+writes duck timing and bus trims through the parameter seqlock so a preset lands
+as one coherent set, and `/api/automation/state` returns the coherent meters and
+duck state the audio thread publishes back. All three routes are cheap and
+never touch audio state directly: the ring and the two seqlocks are the whole
+handoff, so a console polling at 10 Hz cannot stall a block.
+
 Authentication is optional: set `SIGNALPATH_API_TOKEN` and every `/api` call
 must send `Authorization: Bearer <token>`. Without it the bridge is open — bind
 it to localhost.
@@ -33,6 +42,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from aac_streaming_encoder import AACEncoderError, StreamingAACEncoder
+from automation_events import DuckSource, ParamId
+from automation_runtime import AutomationControl, AutomationRuntime
 from codec_backend_guard import CodecStatus, codec_backend
 from dsp_chain_state import PUBLIC_PRESETS, dsp_state
 
@@ -74,6 +85,45 @@ class StartRequest(BaseModel):
     bitrate_kbps: int = Field(default=64, ge=24, le=320)
     profile: str = "he-aacv2"
     sample_rate: int = Field(default=48_000, ge=8_000, le=96_000)
+
+
+class AutomationEventRequest(BaseModel):
+    """One automation instruction, in the vocabulary `automation_events` defines.
+
+    `at` books the event against the audio clock in seconds ("the hard stop is
+    at 09:59:58"); omitting it means "the next block". `source` names the duck
+    arbiter for `duck` and `unduck`, and is ignored by the kinds that have none.
+    """
+
+    kind: str = Field(default="", max_length=32)
+    source: str = Field(default="mic", max_length=16)
+    track_id: int = 0
+    length_s: float = 0.0
+    depth_db: float = 0.0
+    hold_ms: float = 0.0
+    fade_ms: float = 0.0
+    at: Optional[float] = None
+
+
+class AutomationParamsRequest(BaseModel):
+    """Duck timing, depth and bus trims, named as the parameter block names them.
+
+    Only the fields sent are changed. The write is one coherent set through the
+    seqlock, so attack and hold can never be half-applied to a block, and it
+    takes effect on the next block the audio thread runs.
+    """
+
+    duck_depth_db: Optional[float] = None
+    duck_attack_ms: Optional[float] = None
+    duck_hold_ms: Optional[float] = None
+    duck_release_ms: Optional[float] = None
+    duck_fade_ms: Optional[float] = None
+    bed_leveling_db: Optional[float] = None
+    mic_trim_db: Optional[float] = None
+    bed_trim_db: Optional[float] = None
+    cart_trim_db: Optional[float] = None
+    logger_trim_db: Optional[float] = None
+    cue_trim_db: Optional[float] = None
 
 
 class _Meter:
@@ -358,6 +408,56 @@ def _require_token(authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing API token")
 
 
+# ── automation runtime ────────────────────────────────────────────────
+# One runtime for the bridge. The console publishes events and polls state
+# here; whichever thread owns the block loop calls
+# `automation_rt.process_stereo()`. Until that loop is running the ring simply
+# accumulates pending events and telemetry reports its initial frame, which is
+# the honest answer to "is anything ducking?" when no audio is flowing.
+
+automation_rt = AutomationRuntime(
+    block_size=max(256, int(dsp_state.block_size))
+)
+automation = AutomationControl(automation_rt)
+
+_DUCK_SOURCES = {
+    "mic": DuckSource.MIC,
+    "vt": DuckSource.VT,
+    "cart": DuckSource.CART,
+    "segue": DuckSource.SEGUE,
+}
+
+
+# Parameter names are the block's own slot names, lowercased, so the value a
+# console writes is the value it reads back from state. Limits match what the
+# audio thread clamps to; the route rejects a write outside them rather than
+# accepting a number it would silently change.
+_PARAM_LIMITS = {
+    ParamId.DUCK_DEPTH_DB: (0.0, 24.0),
+    ParamId.DUCK_ATTACK_MS: (1.0, 2_000.0),
+    ParamId.DUCK_HOLD_MS: (0.0, 10_000.0),
+    ParamId.DUCK_RELEASE_MS: (5.0, 5_000.0),
+    ParamId.DUCK_FADE_MS: (2.0, 100.0),
+    ParamId.BED_LEVELING_DB: (0.0, 6.0),
+    ParamId.MIC_TRIM_DB: (-60.0, 24.0),
+    ParamId.BED_TRIM_DB: (-60.0, 24.0),
+    ParamId.CART_TRIM_DB: (-60.0, 24.0),
+    ParamId.LOGGER_TRIM_DB: (-60.0, 24.0),
+    ParamId.CUE_TRIM_DB: (-60.0, 24.0),
+}
+_PARAM_IDS = {param.name.lower(): param for param in ParamId}
+
+
+def _duck_source(name: str) -> DuckSource:
+    try:
+        return _DUCK_SOURCES[name.strip().lower()]
+    except KeyError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown duck source {name!r}; expected one of {sorted(_DUCK_SOURCES)}",
+        ) from None
+
+
 # ── routes ──────────────────────────────────────────────────────────────
 
 
@@ -479,6 +579,119 @@ async def feed(request: Request, authorization: str | None = Header(default=None
     # the meter polls and stop control at 5 Hz.
     written = await run_in_threadpool(manager.feed, pcm)
     return {"ok": True, "bytes_out": written, "frames": manager.status()["frames"]}
+
+
+# ── broadcast automation and segue ducking ────────────────────────────
+
+
+@app.post("/api/automation/event")
+async def automation_event(
+    req: AutomationEventRequest, authorization: str | None = Header(default=None)
+) -> dict[str, Any]:
+    """Publish one automation event to the audio thread.
+
+    Deliberately `async` with nothing to await: publishing mutates the ring's
+    write slot, and the event ring is single-producer, so every event must be
+    published from the one thread the event loop already serialises. A 503
+    means the ring is full — the audio thread is not draining — and the
+    instruction did not land, which is what an operator needs to hear rather
+    than a 200 that quietly dropped a hard stop.
+    """
+    _require_token(authorization)
+    kind = req.kind.strip().lower().replace("-", "_")
+    if kind == "track_start":
+        accepted = automation.track_start(
+            req.track_id, req.length_s, req.depth_db, at=req.at
+        )
+    elif kind == "track_end":
+        accepted = automation.track_end(at=req.at)
+    elif kind == "segue":
+        accepted = automation.segue(req.depth_db, req.hold_ms, at=req.at)
+    elif kind == "cart":
+        accepted = automation.cart(req.hold_ms, req.depth_db)
+    elif kind == "show_mark":
+        accepted = automation.mark(at=req.at)
+    elif kind == "duck":
+        accepted = automation.duck(_duck_source(req.source), req.depth_db, req.hold_ms)
+    elif kind == "unduck":
+        accepted = automation.unduck(_duck_source(req.source))
+    elif kind == "mic_open":
+        accepted = automation.mic(True, req.depth_db)
+    elif kind == "mic_close":
+        accepted = automation.mic(False)
+    elif kind == "hard_stop":
+        accepted = automation.hard_stop(req.fade_ms, at=req.at)
+    elif kind == "news_join":
+        accepted = automation.news_join(req.fade_ms, at=req.at)
+    elif kind == "resume":
+        accepted = automation.resume(at=req.at)
+    else:
+        raise HTTPException(status_code=404, detail=f"Unknown automation kind {req.kind!r}")
+    if not accepted:
+        raise HTTPException(
+            status_code=503,
+            detail="Automation queue is full — the audio thread is not draining events",
+        )
+    return {
+        "ok": True,
+        "kind": kind,
+        "events_pending": automation_rt.events.pending,
+        "engine": automation.diagnostics(),
+    }
+
+
+@app.post("/api/automation/params")
+async def automation_params(
+    req: AutomationParamsRequest, authorization: str | None = Header(default=None)
+) -> dict[str, Any]:
+    """Set duck timing, depth, leveling or bus trims as one coherent block.
+
+    Partial by design: an operator nudging attack must not have to resend depth
+    and every trim. The values land on the next block the audio thread runs, so
+    the `applied` block echoed here is what is now committed — not a claim that
+    a block has already played with it.
+    """
+    _require_token(authorization)
+    staged: dict[ParamId, float] = {}
+    for name, param in _PARAM_IDS.items():
+        value = getattr(req, name, None)
+        if value is None:
+            continue
+        number = float(value)
+        low, high = _PARAM_LIMITS[param]
+        if not math.isfinite(number) or not low <= number <= high:
+            raise HTTPException(
+                status_code=400, detail=f"{name} must be {low:g}–{high:g}"
+            )
+        staged[param] = number
+    if not staged:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No parameters supplied; send at least one of {sorted(_PARAM_IDS)}",
+        )
+    automation.set_params(staged)
+    return {"ok": True, "applied": automation.params()}
+
+
+@app.get("/api/automation/state")
+async def automation_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Coherent automation state for the console.
+
+    `metrics` is one audio-thread frame: loudness, true peak, duck gain and
+    target depth, hold left, remaining track time, dead air, dropped events.
+    `engine` is the loop's own counters: sample rate, block size, queue depth,
+    buffer growth. `params` is the committed parameter block, what
+    `/api/automation/params` last wrote — the echo a console needs to show the
+    attack and hold it set before the audio thread has played a block with them.
+    A reader never sees half of an update, so a console can label "−12 dB, 4.2 s
+    left" without the two numbers disagreeing.
+    """
+    _require_token(authorization)
+    return {
+        "metrics": automation.state(),
+        "engine": automation.diagnostics(),
+        "params": automation.params(),
+    }
 
 
 @app.exception_handler(AACEncoderError)

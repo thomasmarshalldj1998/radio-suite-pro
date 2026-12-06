@@ -20,6 +20,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from dsp_chain_state import MODULE_DEFS  # noqa: E402
 from proc_bitrate_allocation import BitrateAllocation  # noqa: E402
 from proc_downmix_preview import DownmixPreview  # noqa: E402
 from proc_downward_compressor import DownwardCompressor  # noqa: E402
@@ -214,6 +215,21 @@ def test_presets() -> None:
     flat = parser["Reference-Flat"]
     check("presets: flat disables every stage", all(flat.get(f"{s}.enabled") == "false" for s in STAGES))
     check("presets: FM pre-emphasis is 50 us", parser.get("FM-Reference", "pre_emphasis_filter.time_constant_us") == "50")
+    # The loader skips a key that names a parameter its stage does not have, so
+    # a preset can advertise a setting that never reaches the audio path. Every
+    # key here must resolve against the module schema.
+    specs = {mid: params for mid, _name, _category, params in MODULE_DEFS}
+    unknown = []
+    for section in parser.sections():
+        if section in ("meta", "chain"):
+            continue
+        for key in parser[section]:
+            if "." not in key:
+                continue
+            stage, param = key.split(".", 1)
+            if stage not in specs or (param != "enabled" and param not in specs[stage]):
+                unknown.append(f"{section}:{key}")
+    check("presets: every key names a real stage parameter", not unknown)
 
 
 def main() -> int:

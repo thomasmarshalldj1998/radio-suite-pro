@@ -3,8 +3,12 @@ node_modules
 dist
 dist-desktop
 release
-build
+# build/ is electron-builder's buildResources (icon + installer art) and must
+# be versioned: it is written by `bun run desktop:icon`, not by a bundler.
 __pycache__/
 *.pyc
 # Convex's generated types ARE versioned: CI typechecks and bundles from a
 # fresh checkout, where `convex dev` never ran (they are never hand-edited).
+
+# Chat/agent screenshots — not part of the app
+artifacts/

@@ -1,5 +1,5 @@
 import type { SignalMode, SourceKind } from "@/lib/audio/engine";
-import { getEngine } from "@/lib/audio/engine";
+import { getEngine, signalModeLabel } from "@/lib/audio/engine";
 import type { ProcessorParams } from "@/lib/audio/params";
 import { formatTime } from "@/lib/audio/params";
 import { CtrlRow, SectionHead, Seg, Val } from "@/components/console/controls";
@@ -186,9 +186,7 @@ export function SourceModule({
             <div className="min-w-0">
               <p className="truncate text-xs font-medium">
                 {genOn
-                  ? signalMode === "tone"
-                    ? "1 kHz tone · −18 dBFS"
-                    : "Pink noise · −18 dBFS"
+                  ? `${signalModeLabel(signalMode)} · −18 dBFS`
                   : "Generator off — stream silent"}
               </p>
               <p className="mt-0.5 text-[10px] text-muted-foreground">

@@ -527,6 +527,7 @@ section("9 · RDS CRC-10 (independent cross-check) and group framing");
   // group framing: 4-group PS assembly, block fields, DI segment walk
   const ps = "TESTFM  ";
   const src = new RdsBitSource(0x1234, ps, 10, 0);
+  src.setConfig({ stereo: true }); // DI must reflect the pilot this encoder feeds
   let framingOk = true;
   let detail = "";
   for (let seg = 0; seg < 4 && framingOk; seg++) {
@@ -550,7 +551,7 @@ section("9 · RDS CRC-10 (independent cross-check) and group framing");
       ((dataB >>> 10) & 1) === 0 &&
       ((dataB >>> 5) & 0x1f) === 10 &&
       ((dataB >>> 3) & 1) === 1 &&
-      ((dataB >>> 2) & 1) === ((8 >> seg) & 1) &&
+      ((dataB >>> 2) & 1) === ((8 >> (3 - seg)) & 1) &&
       (dataB & 3) === seg &&
       dataC === 0xdce8 &&
       dataD === ((ps.charCodeAt(2 * seg) << 8) | ps.charCodeAt(2 * seg + 1));
@@ -566,7 +567,7 @@ section("9 · RDS CRC-10 (independent cross-check) and group framing");
   const bits: number[] = [];
   for (let i = 0; i < 104; i++) bits.push(src.next());
   const wD = bitsToNum(bits, 78, 26);
-  const segNow = bitsToNum(bits, 26, 26) & 3;
+  const segNow = (bitsToNum(bits, 26, 26) >>> 10) & 3;
   const want = (psChars: string, seg: number): number =>
     (psChars.charCodeAt(2 * seg) << 8) | psChars.charCodeAt(2 * seg + 1);
   near(
@@ -606,6 +607,7 @@ section("10 · RDS end-to-end: 57 kHz baseband → bits → groups");
   // expected bit stream from an independent source with identical params
   const expected: number[] = [];
   const ref = new RdsBitSource(0x1234, ps);
+  ref.setConfig({ stereo: true }); // the generator sets DI from the pilot
   for (let i = 0; i < 320; i++) expected.push(ref.next());
 
   const mean = (a: number, b: number, shift: number): number => {
@@ -801,6 +803,654 @@ section("12 · hot-noise sweep and 44.1 kHz engine rate");
   near("44.1k: outRate = 176400", g44.outRate, 176400, 0);
   near("44.1k: 1 kHz level", db20(amp(o44, 1000, g44.outRate) / 0.5), db20(0.9), 0.25);
   near("44.1k: pilot level", amp(o44, 19000, g44.outRate), 0.09, 0.0015);
+}
+
+section("13 · ITU-R BS.412 multiplex-power limiter");
+{
+  // A hot, fully modulated programme: 1 kHz at −1 dBFS into 75 µs emphasis.
+  const hot = (s: number): [Float32Array, Float32Array] => {
+    const l = tone(IN, 1000, 0.9, s, BLOCK);
+    return [l, l];
+  };
+  const hotBlocks = Math.ceil((75 * IN) / BLOCK);
+  const limited = new MpxGenerator(
+    IN,
+    fmParams(
+      {
+        on: true,
+        pilotPct: 9,
+        rdsPct: 0,
+        powerLimit: { on: true, limitDbr: 0 },
+      },
+      { emphasis: "75" },
+    ),
+    BLOCK,
+  );
+  for (let b = 0; b < hotBlocks; b++) {
+    const [l, r] = hot(b * BLOCK);
+    limited.process(l, r);
+  }
+  const st = limited.takeStats();
+  check(
+    "the limiter engages on a hot composite",
+    st.powerLimitOn && st.powerLimitedDb > 3,
+    `−${st.powerLimitedDb.toFixed(2)} dB`,
+  );
+  check(
+    "the 60 s multiplex power lands on the 0 dBr limit",
+    st.powerDbr <= 0.75,
+    `${st.powerDbr.toFixed(2)} dBr`,
+  );
+  check(
+    "the reporting window really covers 60 s",
+    st.powerWindowSeconds > 55,
+    `${st.powerWindowSeconds.toFixed(1)} s`,
+  );
+
+  const hot20 = Math.ceil((20 * IN) / BLOCK);
+  const free = new MpxGenerator(
+    IN,
+    fmParams(
+      { on: true, pilotPct: 9, rdsPct: 0, powerLimit: { on: false, limitDbr: 0 } },
+      { emphasis: "75" },
+    ),
+    BLOCK,
+  );
+  for (let b = 0; b < hot20; b++) {
+    const [l, r] = hot(b * BLOCK);
+    free.process(l, r);
+  }
+  const f = free.takeStats();
+  check(
+    "bypassed, the same programme reads far over the limit",
+    f.powerLimitedDb === 0 && f.powerDbr > 3,
+    `${f.powerDbr.toFixed(2)} dBr`,
+  );
+
+  // The gain is on the audio terms only, so a limited generator and a free one
+  // must emit bit-identical pilot/RDS once the audio stops.
+  const runHotThenSilence = (on: boolean) => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams(
+        { on: true, pilotPct: 9, rdsPct: 0, powerLimit: { on, limitDbr: 0 } },
+        { emphasis: "75" },
+      ),
+      BLOCK,
+    );
+    for (let b = 0; b < hot20; b++) {
+      const [l, r] = hot(b * BLOCK);
+      gen.process(l, r);
+    }
+    const tail: Float32Array[] = [];
+    for (let b = 0; b < 40; b++) {
+      tail.push(
+        new Float32Array(
+          gen.process(new Float32Array(BLOCK), new Float32Array(BLOCK)),
+        ),
+      );
+    }
+    return { tail, stats: gen.takeStats() };
+  };
+  const limitedTail = runHotThenSilence(true);
+  const freeTail = runHotThenSilence(false);
+  let maxDiff = 0;
+  // The interpolators carry ~1 block of audio history, so compare after the
+  // programme has actually stopped rather than over its decaying tail.
+  for (let k = 6; k < limitedTail.tail.length; k++) {
+    const x = limitedTail.tail[k];
+    const y = freeTail.tail[k];
+    for (let i = 0; i < x.length; i++) {
+      maxDiff = Math.max(maxDiff, Math.abs(x[i] - y[i]));
+    }
+  }
+  check(
+    "pilot and RDS ride through untouched while the audio is limited",
+    maxDiff < 1e-7 && limitedTail.stats.powerLimitedDb > 1,
+    `max Δ ${maxDiff.toExponential(2)} · −${limitedTail.stats.powerLimitedDb.toFixed(1)} dB`,
+  );
+}
+
+section("14 · FM multipath protection");
+{
+  // Pure side signal: L = −R at 13 kHz, so the composite carries only
+  // 38 kHz ± 13 kHz. A mono 13 kHz pair then proves the L+R band is untouched.
+  const sideOnly = (s: number): [Float32Array, Float32Array] => [
+    tone(IN, 13000, 0.5, s, BLOCK),
+    tone(IN, 13000, -0.5, s, BLOCK),
+  ];
+  const monoOnly = (s: number): [Float32Array, Float32Array] => [
+    tone(IN, 13000, 0.5, s, BLOCK),
+    tone(IN, 13000, 0.5, s, BLOCK),
+  ];
+  const measure = (
+    lr: (s: number) => [Float32Array, Float32Array],
+    multipath?: { on: boolean; bandwidthHz: number },
+  ) => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams(
+        {
+          on: true,
+          pilotPct: 9,
+          rdsPct: 0,
+          ceilingPct: 110,
+          ...(multipath ? { multipath } : {}),
+        },
+        { emphasis: "off" },
+      ),
+      BLOCK,
+    );
+    const comp = steady(gen, lr);
+    return {
+      lower: amp(comp, 38000 - 13000, gen.outRate),
+      upper: amp(comp, 38000 + 13000, gen.outRate),
+      pilot: amp(comp, 19000, gen.outRate),
+      mono: amp(comp, 13000, gen.outRate),
+    };
+  };
+
+  const full = measure(sideOnly, { on: false, bandwidthHz: 15000 });
+  const narrow = measure(sideOnly, { on: true, bandwidthHz: 11000 });
+  check(
+    "a 13 kHz sideband is present at full stereo bandwidth",
+    full.lower > 0.05 && full.upper > 0.05,
+    `${full.lower.toFixed(3)} / ${full.upper.toFixed(3)}`,
+  );
+  check(
+    "multipath protection removes the lower sideband",
+    narrow.lower < full.lower * 0.01,
+    `${narrow.lower.toExponential(2)}`,
+  );
+  check(
+    "and the upper sideband with it",
+    narrow.upper < full.upper * 0.01,
+    `${narrow.upper.toExponential(2)}`,
+  );
+  check(
+    "the 19 kHz pilot is untouched",
+    Math.abs(narrow.pilot - full.pilot) < 0.001,
+    `${full.pilot.toFixed(4)} → ${narrow.pilot.toFixed(4)}`,
+  );
+
+  const monoFull = measure(monoOnly, { on: false, bandwidthHz: 15000 });
+  const monoNarrow = measure(monoOnly, { on: true, bandwidthHz: 11000 });
+  check(
+    "the L+R band keeps its full bandwidth",
+    Math.abs(monoNarrow.mono - monoFull.mono) / monoFull.mono < 0.02,
+    `${monoFull.mono.toFixed(3)} → ${monoNarrow.mono.toFixed(3)}`,
+  );
+}
+
+/* ─────────────────── 15 · composite clipper extra drive ─────────────────── */
+
+section("15 · composite clipper extra drive");
+{
+  const mono = (s: number): [Float32Array, Float32Array] => [
+    tone(IN, 1000, 0.8, s, BLOCK),
+    tone(IN, 1000, 0.8, s, BLOCK),
+  ];
+  const run = (clipDriveDb: number) => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams(
+        { on: true, rdsPct: 0, ceilingPct: 100, clipDriveDb },
+        { emphasis: "off" },
+      ),
+      BLOCK,
+    );
+    const comp = steady(gen, mono);
+    return {
+      comp,
+      stats: gen.takeStats(),
+      tone: amp(comp, 1000, gen.outRate),
+    };
+  };
+
+  const flat = run(0);
+  const lift = run(2);
+  const driven = run(6);
+
+  check(
+    "no drive: nothing is clipped",
+    flat.stats.clipPct === 0,
+    `clip=${flat.stats.clipPct.toFixed(2)}%`,
+  );
+  check(
+    "+2 dB of drive is passed straight through",
+    Math.abs(lift.tone / flat.tone - 1.259) < 0.02 && lift.stats.clipPct === 0,
+    `${(20 * Math.log10(lift.tone / flat.tone)).toFixed(2)} dB, clip=${lift.stats.clipPct.toFixed(2)}%`,
+  );
+  check(
+    "+6 dB drives the clipper",
+    driven.stats.clipPct > 5 && driven.stats.modPct > 100,
+    `clip=${driven.stats.clipPct.toFixed(1)}% mod=${driven.stats.modPct.toFixed(1)}%`,
+  );
+  atMost(
+    "and total deviation still stops at the ceiling",
+    maxAbs(driven.comp),
+    1.0 + 1e-6,
+  );
+}
+
+/* ─────────────────── 16 · 25 µs pre-emphasis ─────────────────── */
+
+section("16 · 25 µs pre-emphasis (extra time constant)");
+{
+  near("25 µs corner", emphasisCornerHz("25"), 6366.198, 0.01);
+  near(
+    "25 µs boost at the corner = 3.01 dB",
+    emphasisBoostDb("25", emphasisCornerHz("25")),
+    3.0103,
+    0.001,
+  );
+  near("25 µs boost at 15 kHz", emphasisBoostDb("25", 15000), 8.163, 0.02);
+
+  const measured = (emphasis: FmParams["emphasis"]) => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams({ on: false, rdsPct: 0 }, { emphasis }),
+      BLOCK,
+    );
+    const comp = steady(gen, (s) => [
+      tone(IN, 10000, 0.2, s, BLOCK),
+      tone(IN, 10000, 0.2, s, BLOCK),
+    ]);
+    return amp(comp, 10000, gen.outRate);
+  };
+  const flat = measured("off");
+  const boost = 20 * Math.log10(measured("25") / flat);
+  check(
+    "the 25 µs shelf measures as the ideal +5.40 dB at 10 kHz",
+    Math.abs(boost - emphasisBoostDb("25", 10000)) < 0.15,
+    `${boost.toFixed(2)} dB vs ${emphasisBoostDb("25", 10000).toFixed(2)} dB`,
+  );
+}
+
+/* ──────────────── 17 · 67 kHz SCA carrying programme ──────────────── */
+
+section("17 · 67 kHz SCA with programme audio");
+{
+  const run = (scaSource: "tone" | "program") => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams(
+        { on: true, pilotPct: 9, rdsPct: 0, scaPct: 10, scaSource },
+        { emphasis: "off" },
+      ),
+      BLOCK,
+    );
+    const comp = steady(gen, (s) => [
+      tone(IN, 1000, 0.5, s, BLOCK),
+      tone(IN, 1000, 0.5, s, BLOCK),
+    ]);
+    return {
+      lower: amp(comp, 66000, gen.outRate),
+      carrier: amp(comp, 67000, gen.outRate),
+      upper: amp(comp, 68000, gen.outRate),
+      stats: gen.takeStats(),
+    };
+  };
+  const modulated = run("program");
+  const plain = run("tone");
+
+  check(
+    "programme audio FM-modulates the 67 kHz subcarrier",
+    modulated.lower > 0.01 && modulated.upper > 0.01,
+    `${modulated.lower.toFixed(3)} / ${modulated.upper.toFixed(3)}`,
+  );
+  check(
+    "the FM sidebands are symmetrical",
+    Math.abs(modulated.upper - modulated.lower) / Math.max(1e-9, modulated.lower) <
+      0.15,
+    `${modulated.lower.toFixed(3)} vs ${modulated.upper.toFixed(3)}`,
+  );
+  check(
+    "an unmodulated SCA tone leaves the sidebands empty",
+    plain.lower < modulated.lower * 0.05 &&
+      plain.upper < modulated.upper * 0.05,
+    `${plain.lower.toExponential(2)} / ${plain.upper.toExponential(2)}`,
+  );
+  near(
+    "the SCA still reports its 10 % injection",
+    modulated.stats.components.scaPct,
+    10,
+    0.5,
+  );
+}
+
+/* ─────────── 18 · BreakawayOne combo test signal and phase ─────────── */
+
+section("18 · combo MPX test signal and phase check");
+{
+  const gen = new MpxGenerator(
+    IN,
+    fmParams(
+      { on: true, pilotPct: 9, rdsPct: 0, scaPct: 0, testTone: "combo" },
+      { emphasis: "off" },
+    ),
+    BLOCK,
+  );
+  const comp = runBlocks(
+    gen,
+    () => [new Float32Array(BLOCK), new Float32Array(BLOCK)],
+    24,
+  );
+  const square = amp(comp, 50, gen.outRate);
+  check(
+    "the 50 Hz square drives the mono channel",
+    square > 0.3,
+    `${square.toFixed(3)} at 50 Hz`,
+  );
+
+  const band = (buf: Float32Array, lo: number, hi: number): number => {
+    const spec = spectrumDb(buf);
+    const binHz = gen.outRate / (spec.length * 2);
+    let peak = -Infinity;
+    for (let k = Math.ceil(lo / binHz); k <= Math.floor(hi / binHz); k++) {
+      peak = Math.max(peak, spec[k]);
+    }
+    return peak;
+  };
+  const sweepBand = band(comp, 36500, 39500);
+  check(
+    "the stereo sweep reaches the 38 kHz subcarrier",
+    sweepBand >= -70,
+    `${sweepBand.toFixed(1)} dB around 38 kHz`,
+  );
+
+  const quiet = new MpxGenerator(
+    IN,
+    fmParams(
+      { on: true, pilotPct: 9, rdsPct: 0, scaPct: 0, testTone: "off" },
+      { emphasis: "off" },
+    ),
+    BLOCK,
+  );
+  const silence = runBlocks(
+    quiet,
+    () => [new Float32Array(BLOCK), new Float32Array(BLOCK)],
+    24,
+  );
+  check(
+    "and is the only source of side energy there",
+    band(silence, 36500, 39500) <= sweepBand - 15,
+    `${band(silence, 36500, 39500).toFixed(1)} dB with the test off`,
+  );
+
+  const ph = new MpxGenerator(
+    IN,
+    fmParams(
+      {
+        on: true,
+        pilotPct: 0,
+        rdsPct: 0,
+        scaPct: 0,
+        testTone: "combo",
+        testPhase: true,
+      },
+      { emphasis: "off" },
+    ),
+    BLOCK,
+  );
+  const wave = runBlocks(
+    ph,
+    () => [new Float32Array(BLOCK), new Float32Array(BLOCK)],
+    24,
+  );
+  const n1 = ph.outRate;
+  let dot = 0;
+  let e1 = 0;
+  let e2 = 0;
+  for (let i = 0; i < n1; i++) {
+    dot += wave[i] * wave[n1 + i];
+    e1 += wave[i] * wave[i];
+    e2 += wave[n1 + i] * wave[n1 + i];
+  }
+  const corr = dot / Math.sqrt(e1 * e2);
+  check(
+    "the phase check inverts the composite every second",
+    corr < -0.4,
+    `1 s correlation ${corr.toFixed(3)}`,
+  );
+
+  const live = new MpxGenerator(
+    IN,
+    fmParams(
+      {
+        on: true,
+        pilotPct: 0,
+        rdsPct: 0,
+        scaPct: 0,
+        testTone: "off",
+        testPhase: true,
+      },
+      { emphasis: "off" },
+    ),
+    BLOCK,
+  );
+  const prog = runBlocks(
+    live,
+    (s) => [tone(IN, 1000, 0.5, s, BLOCK), tone(IN, 1000, 0.5, s, BLOCK)],
+    24,
+  );
+  const n2 = live.outRate;
+  let pd = 0;
+  let pe1 = 0;
+  let pe2 = 0;
+  for (let i = 0; i < n2; i++) {
+    pd += prog[i] * prog[n2 + i];
+    pe1 += prog[i] * prog[i];
+    pe2 += prog[n2 + i] * prog[n2 + i];
+  }
+  const pcorr = pd / Math.sqrt(pe1 * pe2);
+  check(
+    "and it leaves programme alone while no test signal is selected",
+    pcorr > 0.9,
+    `1 s correlation ${pcorr.toFixed(3)}`,
+  );
+}
+
+/* ────────────────── 19 · quadrature RDS carrier ────────────────── */
+
+section("19 · quadrature RDS carrier");
+{
+  const run = (rdsQuadrature: boolean) => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams(
+        {
+          on: true,
+          pilotPct: 9,
+          rdsPct: 5,
+          scaPct: 0,
+          rdsQuadrature,
+          ceilingPct: 118,
+        },
+        { emphasis: "off" },
+      ),
+      BLOCK,
+    );
+    const comp = runBlocks(
+      gen,
+      () => [new Float32Array(BLOCK), new Float32Array(BLOCK)],
+      12,
+    );
+    let ms = 0;
+    for (const v of comp) ms += v * v;
+    const spec = spectrumDb(comp);
+    const binHz = gen.outRate / (spec.length * 2);
+    let rdsPeak = -Infinity;
+    for (let k = Math.ceil(54600 / binHz); k <= Math.floor(59400 / binHz); k++) {
+      rdsPeak = Math.max(rdsPeak, spec[k]);
+    }
+    return {
+      peak: maxAbs(comp),
+      rms: Math.sqrt(ms / comp.length),
+      rdsPeak,
+    };
+  };
+  const inPhase = run(false);
+  const quad = run(true);
+
+  check(
+    "quadrature lowers the composite peak at the same RDS level",
+    quad.peak < inPhase.peak * 0.95,
+    `${(inPhase.peak * 100).toFixed(1)} % → ${(quad.peak * 100).toFixed(1)} %`,
+  );
+  check(
+    "multiplex power is unchanged (same deviation, less peak)",
+    Math.abs(quad.rms / inPhase.rms - 1) < 0.02,
+    `${inPhase.rms.toFixed(5)} → ${quad.rms.toFixed(5)}`,
+  );
+  check(
+    "both carriers still occupy the 57 kHz slot",
+    inPhase.rdsPeak >= -50 && quad.rdsPeak >= -50,
+    `${inPhase.rdsPeak.toFixed(1)} / ${quad.rdsPeak.toFixed(1)} dB`,
+  );
+}
+
+/* ───────────────── 20 · adaptive composite drive ───────────────── */
+
+section("20 · adaptive composite drive");
+{
+  const run = (
+    lr: (s: number) => [Float32Array, Float32Array],
+    clipAuto: boolean,
+  ) => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams(
+        {
+          on: true,
+          pilotPct: 9,
+          rdsPct: 0,
+          scaPct: 0,
+          ceilingPct: 100,
+          clipAuto,
+          clipAutoMaxDb: 3,
+        },
+        { emphasis: "off" },
+      ),
+      BLOCK,
+    );
+    runBlocks(gen, lr, 2);
+    const comp = runBlocks(gen, lr, 120);
+    const stats = gen.takeStats();
+    let ms = 0;
+    for (const v of comp) ms += v * v;
+    return { comp, stats, rms: Math.sqrt(ms / comp.length) };
+  };
+
+  const denseLr = (s: number): [Float32Array, Float32Array] => [
+    tone(IN, 1000, 0.8, s, BLOCK),
+    tone(IN, 1000, 0.8, s, BLOCK),
+  ];
+  /** One full-scale click every six blocks (~0.5 s): very high crest. */
+  const sparseLr = (s: number): [Float32Array, Float32Array] => {
+    const l = new Float32Array(BLOCK);
+    const r = new Float32Array(BLOCK);
+    if (Math.round(s / BLOCK) % 6 === 0) {
+      l[0] = 1;
+      r[0] = 1;
+    }
+    return [l, r];
+  };
+
+  const dense = run(denseLr, true);
+  const manual = run(denseLr, false);
+  const sparse = run(sparseLr, true);
+
+  check(
+    "dense programme earns the full adaptive allowance",
+    Math.abs(dense.stats.autoClipDb - 3) < 0.5,
+    `+${dense.stats.autoClipDb.toFixed(2)} dB at ${(20 * Math.log10(0.8 / (0.8 / Math.SQRT2))).toFixed(1)} dB crest`,
+  );
+  check(
+    "manual mode leaves the dialled drive alone",
+    manual.stats.autoClipDb === 0 &&
+      Math.abs(manual.stats.clipDriveDb) < 0.01,
+    `auto ${manual.stats.autoClipDb} · total ${manual.stats.clipDriveDb.toFixed(2)} dB`,
+  );
+  check(
+    "percussive material gets no extra drive",
+    sparse.stats.autoClipDb < 0.3,
+    `+${sparse.stats.autoClipDb.toFixed(2)} dB on a 0.5 s click train`,
+  );
+  check(
+    "the adaptive drive reaches the ceiling without exceeding it",
+    maxAbs(dense.comp) <= 1.000001 && dense.stats.clipPct > 0,
+    `peak ${(maxAbs(dense.comp) * 100).toFixed(2)} % · clip ${dense.stats.clipPct.toFixed(1)} %`,
+  );
+  check(
+    "and it buys real loudness on the same programme",
+    dense.rms > manual.rms * 1.1,
+    `${(20 * Math.log10(dense.rms / manual.rms)).toFixed(2)} dB more RMS`,
+  );
+  check(
+    "sparse peaks are not clipped by the auto path",
+    sparse.stats.clipPct < 1,
+    `clip ${sparse.stats.clipPct.toFixed(2)} %`,
+  );
+}
+
+/* ─────────────────── 21 · transmitter proof signals ─────────────────── */
+
+section("21 · transmitter proof signals");
+{
+  const runSig = (testTone: "left" | "right" | "pilot") => {
+    const gen = new MpxGenerator(
+      IN,
+      fmParams(
+        { on: true, pilotPct: 9, rdsPct: 0, scaPct: 0, testTone },
+        { emphasis: "off" },
+      ),
+      BLOCK,
+    );
+    const comp = steady(gen, () => [
+      new Float32Array(BLOCK),
+      new Float32Array(BLOCK),
+    ]);
+    return {
+      main: amp(comp, 1000, gen.outRate),
+      lower: amp(comp, 37000, gen.outRate),
+      upper: amp(comp, 39000, gen.outRate),
+      pilot: amp(comp, 19000, gen.outRate),
+    };
+  };
+
+  const left = runSig("left");
+  check(
+    "left-only: the mono channel carries the 1 kHz tone",
+    Math.abs(left.main - 0.36) < 0.02,
+    `${left.main.toFixed(3)} at 1 kHz`,
+  );
+  check(
+    "left-only: the difference channel carries it too",
+    Math.abs(left.lower - 0.18) < 0.02 && Math.abs(left.upper - 0.18) < 0.02,
+    `${left.lower.toFixed(3)} / ${left.upper.toFixed(3)}`,
+  );
+
+  const right = runSig("right");
+  check(
+    "right-only measures the same as left-only (symmetrical proof)",
+    Math.abs(right.main - left.main) < 0.01 &&
+      Math.abs(right.lower - left.lower) < 0.01 &&
+      Math.abs(right.upper - left.upper) < 0.01,
+    `${right.main.toFixed(3)} / ${right.lower.toFixed(3)}`,
+  );
+
+  const pilot = runSig("pilot");
+  check(
+    "pilot-only: no programme audio reaches the exciter",
+    pilot.main < 0.001 && pilot.lower < 0.001 && pilot.upper < 0.001,
+    `main ${pilot.main.toExponential(2)}`,
+  );
+  check(
+    "pilot-only: the 19 kHz pilot is still there",
+    Math.abs(pilot.pilot - 0.09) < 0.002,
+    `${pilot.pilot.toFixed(4)}`,
+  );
 }
 
 /* ─────────────────────────── summary ─────────────────────────── */

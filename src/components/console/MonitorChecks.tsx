@@ -1,6 +1,10 @@
 import { ModuleCard } from "@/components/console/ModuleCard";
 import { CtrlRow, Seg, Val } from "@/components/console/controls";
-import type { ProcessorParams } from "@/lib/audio/params";
+import {
+  monitorCalibration,
+  type MonitorCalibration,
+  type ProcessorParams,
+} from "@/lib/audio/params";
 import { getEngine, type MeterSnapshot } from "@/lib/audio/engine";
 import { cn } from "@/lib/utils";
 import { useEffect, useRef, useState } from "react";
@@ -36,6 +40,33 @@ export function MonitorChecks({
   const inverted = params.monitor.invertL !== params.monitor.invertR;
   const corr = snap.correlation;
   const powered = snap.powered;
+  const cal = monitorCalibration(params);
+  const setCal = (patch: Partial<MonitorCalibration>) =>
+    setParams((p) => ({
+      ...p,
+      monitor: {
+        ...p.monitor,
+        calibration: { ...monitorCalibration(p), ...patch },
+      },
+    }));
+  const band = (label: string, key: "lowDb" | "midDb" | "highDb") => (
+    <CtrlRow key={key} label={label}>
+      <input
+        type="range"
+        min={-12}
+        max={12}
+        step={0.5}
+        value={cal[key]}
+        aria-label={`Speaker calibration ${label} band`}
+        onChange={(e) => setCal({ [key]: Number(e.target.value) })}
+        className="h-1.5 w-full max-w-[170px] cursor-pointer appearance-none rounded-full bg-border accent-signal"
+      />
+      <Val>
+        {cal[key] > 0 ? "+" : ""}
+        {cal[key].toFixed(1)} dB
+      </Val>
+    </CtrlRow>
+  );
 
   return (
     <ModuleCard
@@ -102,12 +133,64 @@ export function MonitorChecks({
         </CtrlRow>
       </div>
 
+      {/* Speaker controller: the room, not the format. Monitor bus only. */}
+      <div className="mt-2 divide-y divide-border/60 rounded border border-border/60">
+        <CtrlRow label="Room EQ">
+          <Seg
+            ariaLabel="Room EQ in circuit"
+            value={cal.on ? "on" : "off"}
+            options={[
+              { value: "off", label: "Flat" },
+              { value: "on", label: "Calibrated" },
+            ]}
+            onChange={(v) => setCal({ on: v === "on" })}
+          />
+          <span className="text-[10px] leading-4 text-muted-foreground">
+            Low · mid · high shelves for the speakers in this room.
+          </span>
+        </CtrlRow>
+        {band("Low 120 Hz", "lowDb")}
+        {band("Mid 1 kHz", "midDb")}
+        {band("High 6 kHz", "highDb")}
+        <CtrlRow label="Loudness">
+          <Seg
+            ariaLabel="Volume-based loudness"
+            value={cal.loudness ? "on" : "off"}
+            options={[
+              { value: "off", label: "Off" },
+              { value: "on", label: "On" },
+            ]}
+            onChange={(v) => setCal({ loudness: v === "on" })}
+          />
+          <span className="text-[10px] leading-4 text-muted-foreground">
+            Restores low and high end as the monitor volume comes down.
+          </span>
+        </CtrlRow>
+        <CtrlRow label="Protection">
+          <Seg
+            ariaLabel="Monitor protection limiter"
+            value={cal.protect ? "on" : "off"}
+            options={[
+              { value: "off", label: "Off" },
+              { value: "on", label: "On" },
+            ]}
+            onChange={(v) => setCal({ protect: v === "on" })}
+          />
+          <span className="text-[10px] leading-4 text-muted-foreground">
+            Soft −1 dBFS ceiling so a calibration boost cannot clip the speakers.
+          </span>
+        </CtrlRow>
+      </div>
+
       <CorrelationHistory />
 
       <p className="mt-2 text-[10px] leading-4 text-muted-foreground">
         {mono
           ? "Mono check engaged: the monitor is being folded, the program and the stream are untouched."
           : "A correlation that sits below zero means the left and right channels cancel; fold to mono before you trust the image on air."}
+        {cal.on || cal.protect
+          ? " Speaker correction is on the monitor path only — switch it off for a bit-exact audition of the stream feed."
+          : ""}
       </p>
     </ModuleCard>
   );

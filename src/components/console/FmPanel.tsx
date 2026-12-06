@@ -248,6 +248,7 @@ function ComponentBars({ snap }: { snap: FmSnapshot }) {
 
 const EMPHASIS_OPTIONS: { value: FmEmphasis; label: string }[] = [
   { value: "off", label: "Off" },
+  { value: "25", label: "25 µs" },
   { value: "50", label: "50 µs" },
   { value: "75", label: "75 µs" },
 ];
@@ -264,6 +265,8 @@ export function FmPanel({
   const set = (patch: Partial<FmParams>) => onChange({ ...fm, ...patch });
   const setMpx = (patch: Partial<FmParams["mpx"]>) =>
     onChange({ ...fm, mpx: { ...fm.mpx, ...patch } });
+  const powerLimit = fm.mpx.powerLimit ?? { on: false, limitDbr: 0 };
+  const multipath = fm.mpx.multipath ?? { on: false, bandwidthHz: 15000 };
 
   const corner =
     fm.emphasis === "off" ? null : emphasisCornerHz(fm.emphasis);
@@ -320,6 +323,162 @@ export function FmPanel({
             </Val>
           </CtrlRow>
 
+          {/* ITU-R BS.412: the clause limits multiplex *power* over 60 s, a
+              stricter constraint than peak deviation. The gain is taken from
+              the audio terms only, so pilot and RDS stay locked. */}
+          <CtrlRow label="BS.412">
+            <Seg
+              ariaLabel="ITU-R BS.412 multiplex power limiter"
+              value={powerLimit.on ? "on" : "off"}
+              options={[
+                { value: "off", label: "Off" },
+                { value: "on", label: "Limit" },
+              ]}
+              onChange={(v) =>
+                setMpx({ powerLimit: { ...powerLimit, on: v === "on" } })
+              }
+            />
+            <Seg
+              ariaLabel="Multiplex power limit"
+              value={String(powerLimit.limitDbr)}
+              options={[
+                { value: "0", label: "0 dBr" },
+                { value: "3", label: "+3 dBr" },
+              ]}
+              onChange={(v) =>
+                setMpx({
+                  powerLimit: { ...powerLimit, limitDbr: Number(v) },
+                })
+              }
+            />
+            <Val>
+              {snap.stats
+                ? `${snap.stats.powerDbr.toFixed(1)} dBr${
+                    snap.stats.powerLimitOn
+                      ? ` · −${snap.stats.powerLimitedDb.toFixed(1)} dB`
+                      : ""
+                  }`
+                : "—"}
+            </Val>
+          </CtrlRow>
+
+          {/* Multipath protection: the subcarrier is where multipath noise
+              lives, so narrow L−R and leave L+R alone. */}
+          <CtrlRow label="Multipath">
+            <Seg
+              ariaLabel="Stereo bandwidth (multipath protection)"
+              value={multipath.on ? String(multipath.bandwidthHz) : "off"}
+              options={[
+                { value: "off", label: "Off" },
+                { value: "15000", label: "15k" },
+                { value: "13000", label: "13k" },
+                { value: "11000", label: "11k" },
+              ]}
+              onChange={(v) =>
+                setMpx({
+                  multipath:
+                    v === "off"
+                      ? { ...multipath, on: false }
+                      : { on: true, bandwidthHz: Number(v) },
+                })
+              }
+            />
+            <span className="text-[10px] leading-4 text-muted-foreground">
+              L−R band only — cuts stereo hiss in multipath; the mono band keeps 15 kHz.
+            </span>
+          </CtrlRow>
+
+          {/* BreakawayOne combo test signal: 50 Hz square on the mono sum plus
+              a fast sweep in L−R, so level, separation and deviation read at
+              once. Phase inverts the whole composite on alternate seconds. */}
+          <CtrlRow label="Test signal">
+            <Seg
+              ariaLabel="MPX test signal"
+              value={fm.mpx.testTone ?? "off"}
+              options={[
+                { value: "off", label: "Off" },
+                { value: "combo", label: "Combo" },
+                { value: "left", label: "Left" },
+                { value: "right", label: "Right" },
+                { value: "pilot", label: "Pilot" },
+              ]}
+              onChange={(v) =>
+                setMpx({ testTone: v as FmParams["mpx"]["testTone"] })
+              }
+            />
+            <Seg
+              ariaLabel="Composite phase invert every second"
+              value={fm.mpx.testPhase ? "flip" : "normal"}
+              options={[
+                { value: "normal", label: "Normal" },
+                { value: "flip", label: "Flip 1 s" },
+              ]}
+              onChange={(v) => setMpx({ testPhase: v === "flip" })}
+            />
+            <Val className="truncate text-right">
+              {fm.mpx.testTone === "combo"
+                ? "50 Hz square (mono) + 20 Hz–15 kHz sweep (L−R)"
+                : fm.mpx.testTone === "left" || fm.mpx.testTone === "right"
+                  ? `1 kHz @ −2 dBFS, ${fm.mpx.testTone} channel only`
+                  : fm.mpx.testTone === "pilot"
+                    ? "subcarriers only — no programme audio"
+                    : "programme through the encoder"}
+            </Val>
+          </CtrlRow>
+
+          <CtrlRow label="SCA audio">
+            <Seg
+              ariaLabel="SCA subcarrier source"
+              value={fm.mpx.scaSource ?? "tone"}
+              options={[
+                { value: "tone", label: "Tone" },
+                { value: "program", label: "Programme" },
+              ]}
+              onChange={(v) =>
+                setMpx({ scaSource: v === "program" ? "program" : "tone" })
+              }
+            />
+            <Val className="truncate text-right">
+              {fm.mpx.scaPct <= 0
+                ? "raise SCA above 0 % to inject"
+                : fm.mpx.scaSource === "program"
+                  ? "FM, 5 kHz audio, ±2.5 kHz at 10 %"
+                  : "unmodulated carrier"}
+            </Val>
+          </CtrlRow>
+
+          {/* Adaptive drive: the clipper spends headroom only when the
+              programme is dense enough for it to read as loudness. */}
+          <CtrlRow label="Auto clip">
+            <Seg
+              ariaLabel="Adaptive composite drive"
+              value={fm.mpx.clipAuto ? "auto" : "manual"}
+              options={[
+                { value: "manual", label: "Manual" },
+                { value: "auto", label: "Auto" },
+              ]}
+              onChange={(v) => setMpx({ clipAuto: v === "auto" })}
+            />
+            <Seg
+              ariaLabel="Adaptive drive ceiling"
+              value={String(fm.mpx.clipAutoMaxDb ?? 3)}
+              options={[
+                { value: "3", label: "+3 dB" },
+                { value: "6", label: "+6 dB" },
+              ]}
+              onChange={(v) => setMpx({ clipAutoMaxDb: Number(v) })}
+            />
+            <Val className="truncate text-right">
+              {snap.stats
+                ? `${snap.stats.clipDriveDb.toFixed(1)} dB in circuit${
+                    snap.stats.autoClipDb > 0.05
+                      ? ` · auto +${snap.stats.autoClipDb.toFixed(1)}`
+                      : ""
+                  }`
+                : "dense programme earns drive; percussive gets none"}
+            </Val>
+          </CtrlRow>
+
           <div className="mt-3 flex flex-wrap items-start justify-center gap-4">
             <DigitalCtrl
               label="Pilot"
@@ -363,6 +522,17 @@ export function FmPanel({
               format={(v) => `${v.toFixed(0)} %`}
               onChange={(v) => setMpx({ ceilingPct: v })}
               onReset={() => setMpx({ ceilingPct: 100 })}
+              disabled={!fm.on}
+            />
+            <DigitalCtrl
+              label="Clip drive"
+              value={fm.mpx.clipDriveDb ?? 0}
+              min={0}
+              max={6}
+              step={0.5}
+              format={(v) => `+${v.toFixed(1)} dB`}
+              onChange={(v) => setMpx({ clipDriveDb: v })}
+              onReset={() => setMpx({ clipDriveDb: 0 })}
               disabled={!fm.on}
             />
             <DigitalCtrl

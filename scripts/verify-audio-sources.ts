@@ -240,7 +240,11 @@ console.log("\n1 · power on");
 engine.signalMode = "tone"; // the tone path is the fast one to fake
 await engine.powerOn();
 check(engine.powered, "the engine comes up", `state ${engine.ctx?.state}`);
-check(engine.generatorOn, "and the program source starts with it");
+// Boot is silent by design: pink noise must never reach the bus until the
+// operator runs the generator (see AudioEngine.signalEnabled).
+check(!engine.generatorOn, "and the console boots silent, no generator imposed");
+await engine.setSignalMode("tone");
+check(engine.generatorOn, "and the program source starts when the operator asks");
 check(
   internals.sourceBus.channelCount === 2 && internals.sourceBus.channelCountMode === "explicit",
   "the program bus is forced to two channels",
@@ -269,7 +273,7 @@ await wait(60);
 check(engine.micStatus === "idle", "the microphone is released", engine.micStatus);
 check(internals.micNode === null && internals.micStream === null, "and its node and stream are gone");
 check(stopped.includes("System Default Mic"), "the hardware track was stopped", stopped.join(", "));
-check(engine.generatorOn, "the generator is back on the bus");
+check(engine.generatorOn, "the generator is back on the bus"); // enabled above
 check(liveSources() === 1, "still exactly one source", `${liveSources()} live`);
 
 /* ── 4 · a file source ─────────────────────────────────────────────────── */
@@ -330,6 +334,26 @@ console.log("\n8 · no noise");
 await wait(40);
 check(logs.length === 0, "nothing was logged to console.error/warn", logs.join(" | "));
 check(rejections.length === 0, "no promise rejection escaped", rejections.map(String).join(" | "));
+
+/* ── 9 · alignment generator ───────────────────────────────────────────── */
+
+console.log("\n9 · alignment generator");
+await engine.setSource("signal");
+await wait(40);
+await engine.setSignalMode("square");
+check(
+  engine.generatorOn && engine.signalMode === "square",
+  "the square wave runs on the program bus",
+  engine.signalMode,
+);
+await engine.setSignalMode("sweep");
+check(
+  engine.generatorOn && engine.signalMode === "sweep",
+  "the sweep replaces it without leaving two generators",
+  `${liveSources()} live`,
+);
+engine.stopSignalSource();
+check(!engine.generatorOn, "stopping releases either alignment mode");
 
 console.error = realError;
 console.warn = realWarn;

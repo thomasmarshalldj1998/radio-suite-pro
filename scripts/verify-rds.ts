@@ -352,6 +352,223 @@ check(
   plainTypes.join(""),
 );
 
+/* ── 12-13: clock time, PTY name and the music/speech flag ─────────────── */
+
+console.log("\n12 · clock time, PTY name and the music/speech flag");
+const fixed = Date.UTC(2026, 11, 6, 14, 23, 0);
+const ct = new RdsBitSource(
+  RdsBitSource.parsePi("C479"),
+  "SIGNAL  ",
+  14,
+  0,
+  () => fixed,
+);
+ct.setConfig({
+  rt: "Clock test",
+  clock: true,
+  clockOffset: 2,
+  ptyn: "POP HITS",
+  ms: false,
+});
+const ctGroups: Group[] = [];
+for (let i = 0; i < 40; i++) ctGroups.push(decodeGroup(readBitSource(ct)));
+
+const ctGroup = ctGroups.find((g) => g.type === 4 && g.version === 0);
+const ctCount = ctGroups.filter((g) => g.type === 4).length;
+check("a clock group is sent", ctGroup !== undefined, `${ctCount} in 40 groups`);
+check("and only once a minute", ctCount === 1, `${ctCount} 4A groups`);
+if (ctGroup) {
+  const mjd = ((ctGroup.b & 0b11) << 15) | (ctGroup.c >> 1);
+  const hour = ((ctGroup.c & 1) << 4) | ((ctGroup.d >> 12) & 0xf);
+  const minute = (ctGroup.d >> 6) & 0x3f;
+  const sense = (ctGroup.d >> 5) & 1;
+  const offsetHalf = ctGroup.d & 0x1f;
+  check(
+    "the date is 2026-12-06 as a Modified Julian Day",
+    mjd === 61380,
+    `MJD ${mjd}`,
+  );
+  check(
+    "with the UTC hour and minute",
+    hour === 14 && minute === 23,
+    `${hour}:${String(minute).padStart(2, "0")}`,
+  );
+  check(
+    "and the local offset, east of UTC",
+    sense === 0 && offsetHalf === 2,
+    `${sense ? "-" : "+"}${offsetHalf / 2} h`,
+  );
+} else {
+  check("clock group fields", false, "no 4A group to decode");
+}
+
+const halfText = (g: Group): string =>
+  String.fromCharCode(g.c >> 8, g.c & 0xff, g.d >> 8, g.d & 0xff);
+const ptynGroups = ctGroups.filter((g) => g.type === 10 && g.version === 0);
+check(
+  "the PTY name arrives in 10A groups",
+  ptynGroups.length >= 2,
+  `${ptynGroups.length} groups`,
+);
+const abFlags = ptynGroups.slice(0, 2).map((g) => (g.b >> 4) & 1);
+check(
+  "the halves alternate the A/B flag",
+  abFlags.length === 2 && abFlags[0] !== abFlags[1],
+  abFlags.join(" → "),
+);
+const ptynName = ptynGroups.slice(0, 2).map(halfText).join("");
+check("and reassemble to the name", ptynName === "POP HITS", `"${ptynName}"`);
+
+const musicBit = ctGroups
+  .filter((g) => g.type === 0 && g.version === 0)
+  .map((g) => (g.b >> 3) & 1);
+check(
+  "the speech flag clears the music bit",
+  musicBit.length > 0 && musicBit.every((b) => b === 0),
+  musicBit.slice(0, 8).join(""),
+);
+
+/* ── 14: RadioText presentation (static / scroll / A-B) ────────────────── */
+
+console.log("\n14 · RadioText presentation");
+
+/** Read exactly one sixteen-segment RadioText pass (first look at each address). */
+const readRtPass = (src: { next(): number }): string => {
+  const chars = new Array(64).fill(0x0d);
+  const seen = new Set<number>();
+  for (let i = 0; i < 400 && seen.size < 16; i++) {
+    const g = decodeGroup(readBitSource(src));
+    if (g.type !== 2) continue;
+    const seg = g.b & 0xf;
+    if (seen.has(seg)) continue;
+    seen.add(seg);
+    chars[seg * 4] = (g.c >> 8) & 0xff;
+    chars[seg * 4 + 1] = g.c & 0xff;
+    chars[seg * 4 + 2] = (g.d >> 8) & 0xff;
+    chars[seg * 4 + 3] = g.d & 0xff;
+  }
+  return chars.map((c) => String.fromCharCode(c)).join("").split("\r")[0];
+};
+
+const scrollerRt = new RdsBitSource(RdsBitSource.parsePi(PI), PS, 14);
+scrollerRt.setConfig({ rt: "SCROLLING TEXT", rtMode: "scroll" });
+const passA = readRtPass(scrollerRt).trimEnd();
+const passB = readRtPass(scrollerRt).trimEnd();
+check(
+  passA !== passB,
+  "the scrolling RadioText advances one character per pass",
+  `${JSON.stringify(passA.slice(0, 14))} → ${JSON.stringify(passB.slice(0, 14))}`,
+);
+check(
+  "and the text is still present in the marquee",
+  passA.includes("SCROLL") && passB.includes("SCROLL"),
+  `${passA.slice(0, 20)}`,
+);
+
+const ab = new RdsBitSource(RdsBitSource.parsePi(PI), PS, 14);
+ab.setConfig({ rt: "LINE A", rtAlt: "LINE B", rtMode: "alternate" });
+const first = readRtPass(ab).trimEnd();
+const second = readRtPass(ab).trimEnd();
+const third = readRtPass(ab).trimEnd();
+check(
+  first === "LINE A" && second === "LINE B" && third === "LINE A",
+  "the A/B mode swaps both RadioText lines each pass",
+  `${JSON.stringify(first)} → ${JSON.stringify(second)} → ${JSON.stringify(third)}`,
+);
+
+const fixedRt = new RdsBitSource(RdsBitSource.parsePi(PI), PS, 14);
+fixedRt.setConfig({ rt: "STATIC TEXT", rtMode: "static" });
+check(
+  readRtPass(fixedRt).trimEnd() === "STATIC TEXT" &&
+    readRtPass(fixedRt).trimEnd() === "STATIC TEXT",
+  "static presentation repeats the text unchanged",
+);
+
+/* ── 15: traffic flags, DI stereo bit and the AF list ───────────────────── */
+
+console.log("\n15 · traffic flags, DI and the AF list");
+
+const traffic = new RdsBitSource(RdsBitSource.parsePi(PI), PS, 14);
+traffic.setConfig({ rt: "Traffic test", tp: 1, ta: true, stereo: true });
+const tGroups: Group[] = [];
+for (let i = 0; i < 16; i++) tGroups.push(decodeGroup(readBitSource(traffic)));
+const t0a = tGroups.filter((g) => g.type === 0 && g.version === 0);
+check(
+  tGroups.length > 0 && tGroups.every((g) => ((g.b >> 10) & 1) === 1),
+  "every group carries the TP flag",
+  `${tGroups.filter((g) => ((g.b >> 10) & 1) === 1).length}/${tGroups.length}`,
+);
+check(
+  t0a.length > 0 && t0a.every((g) => ((g.b >> 4) & 1) === 1),
+  "the TA flag is set on every 0A group",
+  `${t0a.length} 0A groups`,
+);
+check(
+  t0a.some((g) => (g.b & 0x3) === 0 && ((g.b >> 2) & 1) === 1),
+  "the DI stereo bit is set when a pilot is transmitted",
+  `segments ${[...new Set(t0a.map((g) => g.b & 0x3))].join(",")}`,
+);
+check(
+  t0a.every((g) => (g.b & 0x3) === 0 || ((g.b >> 2) & 1) === 0),
+  "and only on the segment that carries it",
+);
+
+const mono = new RdsBitSource(RdsBitSource.parsePi(PI), PS, 14);
+mono.setConfig({ rt: "Mono test", tp: 0, ta: false, stereo: false });
+const mGroups: Group[] = [];
+for (let i = 0; i < 16; i++) mGroups.push(decodeGroup(readBitSource(mono)));
+check(
+  mGroups.every((g) => ((g.b >> 10) & 1) === 0),
+  "TP clears when the station is not a traffic programme",
+);
+check(
+  mGroups
+    .filter((g) => g.type === 0 && (g.b & 0x3) === 0)
+    .every((g) => ((g.b >> 2) & 1) === 0),
+  "and the DI stereo bit clears in mono",
+);
+
+const multi = new RdsBitSource(RdsBitSource.parsePi(PI), PS, 14);
+multi.setConfig({ rt: "AF test", af: [96.4, 98.9, 100.1] });
+const afC: number[] = [];
+for (let i = 0; i < 20; i++) {
+  const g = decodeGroup(readBitSource(multi));
+  if (g.type === 0 && g.version === 0) afC.push(g.c);
+}
+check(
+  afC.length >= 3,
+  "the AF list is spread over several 0A groups",
+  `${afC.length} groups`,
+);
+check(
+  (afC[0] >> 8) === 3 && (afC[0] & 0xff) === 89,
+  "the first group states the count and the first frequency",
+  `count=${afC[0] >> 8} code=${afC[0] & 0xff}`,
+);
+check(
+  (afC[1] >> 8) === 114 && (afC[1] & 0xff) === 126,
+  "the next group carries the remaining two frequencies",
+  `${afC[1] >> 8} / ${afC[1] & 0xff}`,
+);
+check(
+  (afC[2] >> 8) === 3 && (afC[2] & 0xff) === 89,
+  "then the list cycles back to the start",
+  `count=${afC[2] >> 8} code=${afC[2] & 0xff}`,
+);
+
+const pair = new RdsBitSource(RdsBitSource.parsePi(PI), PS, 14);
+pair.setConfig({ rt: "AF pair", af: [98.9, 100.1] });
+const pairC: number[] = [];
+for (let i = 0; i < 12; i++) {
+  const g = decodeGroup(readBitSource(pair));
+  if (g.type === 0 && g.version === 0) pairC.push(g.c);
+}
+check(
+  (pairC[1] >> 8) === 126 && (pairC[1] & 0xff) === 0xe0,
+  "an odd tail is padded with the no-AF filler, not a repeated frequency",
+  `${pairC[1] >> 8} / 0x${(pairC[1] & 0xff).toString(16)}`,
+);
+
 console.log(
   `\n${passed} checks passed, ${failed} failed${failed ? " — RDS IS NOT CORRECT" : ""}.`,
 );

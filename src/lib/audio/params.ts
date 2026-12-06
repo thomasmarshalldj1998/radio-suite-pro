@@ -19,6 +19,43 @@ import { DEFAULT_ADVANCED, MS_BANDS, type AdvancedParams } from "./advanced";
  * shelving/peaking set; low/high-pass and notch turn a band into a
  * static filter (its gain control is then inert, as on a real console).
  */
+/** What the monitor bus auditions: the master programme bus or the stream feed. */
+export type MonitorSource = "program" | "stream";
+
+/**
+ * Speaker calibration for the room the console is listened in — the "speaker
+ * controller" every broadcast processor ships with.
+ *
+ * All of it sits on the monitor bus, after the encoder send has been tapped,
+ * so nothing here can reach the stream or the FM composite. Flat bands with
+ * protection off are a true bypass, which is why the default is bypassed: an
+ * audition of the stream feed stays bit-exact until the operator deliberately
+ * corrects for their speakers.
+ */
+export interface MonitorCalibration {
+  /** Room EQ in circuit (flat bands are still unity). */
+  on: boolean;
+  /** Low shelf at 120 Hz, dB (±12). */
+  lowDb: number;
+  /** Peaking band at 1 kHz (Q 1), dB (±12). */
+  midDb: number;
+  /** High shelf at 6 kHz, dB (±12). */
+  highDb: number;
+  /** Equal-loudness contour as the monitor volume comes down. */
+  loudness: boolean;
+  /** Soft −1 dBFS ceiling on the monitor path only. */
+  protect: boolean;
+}
+
+export const DEFAULT_MONITOR_CALIBRATION: MonitorCalibration = {
+  on: false,
+  lowDb: 0,
+  midDb: 0,
+  highDb: 0,
+  loudness: false,
+  protect: false,
+};
+
 export type EqBandType =
   | "peaking"
   | "lowshelf"
@@ -246,8 +283,11 @@ export function limiterClipper(
   return limiter.clipper ?? DEFAULT_CLIPPER;
 }
 
-/** Pre-emphasis time constant: 50 µs (CEPT/Europe) or 75 µs (ITU Region 2). */
-export type FmEmphasis = "off" | "50" | "75";
+/**
+ * Pre-emphasis time constant: 25 µs (some ITU Region 3/legacy networks),
+ * 50 µs (CEPT/Europe) or 75 µs (ITU Region 2).
+ */
+export type FmEmphasis = "off" | "25" | "50" | "75";
 
 /**
  * FM transmission branch — pre-emphasis and the composite (MPX) generator
@@ -282,11 +322,21 @@ export interface FmParams {
     /** RadioText, up to 64 characters (group 2A). */
     rdsRt: string;
     /**
-     * Alternative frequencies in MHz. The first is carried in group 0A's
-     * block C as "one alternative" — the count field is emitted as 1 so the
-     * list is never over-claimed.
+     * Alternative frequencies in MHz, sent as an AF method-A list: the first
+     * 0A group carries the count and the first frequency, the following groups
+     * carry the rest two at a time, and the list cycles.
      */
     rdsAf: number[];
+    /**
+     * Traffic Programme flag (block B bit 10) — this station carries traffic
+     * bulletins. Optional: old saves read as not a traffic programme.
+     */
+    rdsTp?: boolean;
+    /**
+     * Traffic Announcement flag (0A block B bit 4) — a bulletin is on air now,
+     * which switches receivers back from a linked network.
+     */
+    rdsTa?: boolean;
     /** Scroll a longer PS text through the 8-character window. */
     rdsScroll: boolean;
     /**
@@ -301,12 +351,87 @@ export interface FmParams {
      * character ranges of the RadioText (artist, title) in group 11A.
      */
     rdsRtPlus: boolean;
-    /** 67 kHz SCA subcarrier, % of total deviation (unmodulated placeholder). */
+    /**
+     * Music/Speech flag (0A block B, bit 3) — receivers can use it to pick a
+     * speech or music volume. Optional: saves from before it existed read as
+     * music.
+     */
+    rdsMusic?: boolean;
+    /** Programme type name (PTYN, group 10A) — up to eight characters. */
+    rdsPtyn?: string;
+    /**
+     * Transmit Clock-Time and date (group 4A), once a minute, so receivers
+     * with an RDS clock set themselves from the broadcast.
+     */
+    rdsClock?: boolean;
+    /** Local time offset carried in the Clock-Time group, in half hours. */
+    rdsClockOffset?: number;
+    /** 67 kHz SCA subcarrier level, % of total deviation (FCC 73.319: ≤ 10 %). */
     scaPct: number;
+    /**
+     * What the SCA subcarrier carries: a steady unmodulated tone (carrier
+     * check) or band-limited programme audio, frequency-modulated onto 67 kHz
+     * the way a subsidiary-channel receiver expects. Optional: old saves read
+     * as the unmodulated tone.
+     */
+    scaSource?: "tone" | "program";
+    /**
+     * RDS carrier phase. `false` is the IEC 62106 phase (sin 3φ, locked to the
+     * pilot's third harmonic); `true` puts the subcarrier in quadrature, which
+     * keeps its peaks from landing on the pilot/audio peaks and lowers total
+     * composite deviation for the same RDS level.
+     */
+    rdsQuadrature?: boolean;
+    /**
+     * RadioText presentation: `static` sends the text as typed, `scroll`
+     * marquees it through the 64-character field, `alternate` swaps between
+     * RadioText and `rdsRtAlt` once per sixteen-segment pass.
+     */
+    rdsRtMode?: "static" | "scroll" | "alternate";
+    /** Second RadioText line used by the `alternate` presentation. */
+    rdsRtAlt?: string;
+    /**
+     * BreakawayOne-style combo test signal: a 50 Hz square wave on the mono
+     * sum plus a fast 20 Hz–15 kHz sweep in the stereo difference. Measuring
+     * both at once shows up level, separation and deviation problems in one
+     * pass on a modulation monitor.
+     */
+    testTone?: "off" | "combo" | "left" | "right" | "pilot";
+    /** Invert the whole composite every second (DAC/transmitter LF check). */
+    testPhase?: boolean;
     /** Composite clipper ceiling, % of ±75 kHz (US cap: 110 %). */
     ceilingPct: number;
+    /**
+     * Extra drive into the composite clipper, dB. The ceiling still caps total
+     * deviation, so this spends headroom the pilot and subcarrier peaks leave
+     * unused, instead of wasting it on every uncorrelated peak.
+     */
+    clipDriveDb?: number;
+    /**
+     * Adaptive composite drive. Extra clipper drive is only worth spending on
+     * dense programme: a sparse, high-crest signal has peaks the clipper would
+     * have to distort, while a dense one already sits near the ceiling and the
+     * gain buys loudness instead. Optional: old saves read as off.
+     */
+    clipAuto?: boolean;
+    /** Ceiling for the adaptive drive, dB (0–6, default 3). */
+    clipAutoMaxDb?: number;
     /** Overmodulation alarm threshold, % — sustained demand trips it. */
     alarmPct: number;
+    /**
+     * ITU-R BS.412 multiplex-power limiter. Europe's clause limits the *power*
+     * of the complete multiplex over any 60 s to that of a ±19 kHz sine, which
+     * is a different (and stricter) constraint than peak deviation. Optional:
+     * saves made before the limiter existed read as off.
+     */
+    powerLimit?: { on: boolean; limitDbr: number };
+    /**
+     * FM multipath protection — narrow the L−R band (the 38 kHz subcarrier)
+     * while the mono L+R band keeps its full 15 kHz. Multipath noise lives on
+     * the subcarrier, so this trades stereo hiss for a little stereo width in
+     * exactly the places receivers struggle. Optional: old saves = off.
+     */
+    multipath?: { on: boolean; bandwidthHz: number };
   };
 }
 
@@ -451,7 +576,20 @@ export interface ProcessorParams {
    * encoder send always carries the untouched processed programme, so a mono
    * check or a polarity flip can never leak on air.
    */
-  monitor: { mono: boolean; invertL: boolean; invertR: boolean };
+  monitor: {
+    mono: boolean;
+    invertL: boolean;
+    invertR: boolean;
+    /**
+     * What the headphones audition. "program" is the post-master programme
+     * bus; "stream" is the exact feed the encoder is handed (TX feed picker,
+     * Web/HD trim and channel matrix applied), so the operator hears the
+     * physical stream while the stream itself is untouched.
+     */
+    source: MonitorSource;
+    /** Speaker/room calibration and protection — monitor bus only. */
+    calibration?: MonitorCalibration;
+  };
   /** Parallel harmonic exciter (Aphex-style sweetening). */
   exciter: { on: boolean; mix: number; freqHz: number };
   /** FM transmission branch (pre-emphasis + MPX composite generator). */
@@ -465,6 +603,13 @@ export interface ProcessorParams {
    * delayed programme — a dump can never leave the chain out of step.
    */
   delay: { on: boolean; seconds: number };
+  /**
+   * Azimuth / arrival-time correction between the input channels. Positive
+   * values delay the right channel, negative the left, so a spaced microphone
+   * pair or a playout feed with one channel skewed can be brought back into
+   * focus. Zero is a true bypass: a DelayNode at zero adds no samples.
+   */
+  align: { on: boolean; delayMs: number };
   /**
    * Preamp stage in circuit. Optional: absent on old saves = enabled. While
    * bypassed the input trim and calibration offset are zeroed but retained.
@@ -599,7 +744,13 @@ export const DEFAULT_PARAMS: ProcessorParams = {
   },
   stereo: { width: 1, lowMonoHz: 120, on: true },
   loudness: { standard: "spotify", customLufs: LUFS_TARGET, customTpDb: TRUE_PEAK_TARGET },
-  monitor: { mono: false, invertL: false, invertR: false },
+  monitor: {
+    mono: false,
+    invertL: false,
+    invertR: false,
+    source: "program",
+    calibration: { ...DEFAULT_MONITOR_CALIBRATION },
+  },
   exciter: { on: false, mix: 3, freqHz: 3200 },
   fm: {
     on: false,
@@ -617,9 +768,16 @@ export const DEFAULT_PARAMS: ProcessorParams = {
       rdsDelayMs: 0,
       rdsRtAuto: true,
       rdsRtPlus: true,
+      rdsMusic: true,
+      rdsPtyn: "",
+      rdsClock: false,
+      rdsClockOffset: 0,
       scaPct: 0,
       ceilingPct: 100,
+      clipDriveDb: 0,
       alarmPct: 100,
+      powerLimit: { on: false, limitDbr: 0 },
+      multipath: { on: false, bandwidthHz: 15000 },
     },
   },
   rider: {
@@ -630,6 +788,7 @@ export const DEFAULT_PARAMS: ProcessorParams = {
     speed: "fast",
   },
   delay: { on: false, seconds: 7 },
+  align: { on: false, delayMs: 0 },
   preampOn: true,
   outputCondOn: true,
   outputGainDb: 0,
@@ -735,8 +894,8 @@ function mb6(
  * - Signature family: this app's own curated house presets (research
  *   found no manufacturer-shipped "Signature" collection — Telos runs a
  *   sharing program to encourage "signature sounds" instead). Grounded in
- *   documented references: proximity-effect VOG bass, the −14 LUFS / below
- *   −1 dBTP Spotify platform reference, the −16 LUFS stereo podcast
+ *   documented references: proximity-effect VOG bass, the −23 LUFS / below
+ *   −1 dBTP Spotify platform reference, the −23 LUFS stereo podcast
  *   convention (Apple/podnews), and HD/digital-chain guidance for gentler
  *   timing and conservative true-peak headroom.
  * - Omnia texture family: the documented Omnia preset characters — Natural,
@@ -759,9 +918,11 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     name: "Omnia · General",
     description:
       "Balanced house chain in the Omnia mold: gentle levelling, musical 6-band dynamics on the ONE-style crossovers, dynamic-EQ hygiene, −1 dBTP ceiling.",
-    tags: ["General", "Omnia", "−14 LUFS"],
+    tags: ["General", "Omnia", "−23 LUFS"],
     family: "Omnia",
-    params: structuredClone(DEFAULT_PARAMS),
+    params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+    }),
   },
   {
     id: "orban-news-talk",
@@ -771,6 +932,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Speech", "Orban", "Dense"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
       hpf: { on: true, freqHz: 120 },
       eq: {
         on: true,
@@ -820,6 +991,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Speech", "Orban", "Fast"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
       hpf: { on: true, freqHz: 100 },
       eq: {
         on: true,
@@ -869,6 +1050,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Mellow"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -906,7 +1097,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 650,
         makeupDb: 3,
       },
-      rider: { on: true, targetLufs: -26, maxRideDb: 6, gateDb: -58, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 6, gateDb: -58, speed: "slow" },
       stereo: { width: 1.05 },
       limiter: { on: true, ceilingDb: -1.5, attackMs: 2, releaseMs: 220 },
     }),
@@ -919,6 +1110,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Dense"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 70 },
       eq: {
         on: true,
@@ -958,7 +1159,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
       },
       exciter: { on: true, mix: 4, freqHz: 5000 },
       stereo: { width: 1.12 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.8, releaseMs: 60 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 60 },
       outputGainDb: 0,
     }),
   },
@@ -970,6 +1171,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Bass"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -1008,7 +1219,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         makeupDb: 8,
       },
       stereo: { width: 1.15 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.6, releaseMs: 70 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.6, releaseMs: 70 },
     }),
   },
   {
@@ -1019,6 +1230,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Speech", "Omnia", "Voice"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
       hpf: { on: true, freqHz: 80 },
       eq: {
         on: true,
@@ -1056,7 +1277,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 280,
         makeupDb: 5,
       },
-      rider: { on: true, targetLufs: -18, maxRideDb: 10, gateDb: -52, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 10, gateDb: -52, speed: "fast" },
       limiter: { on: true, ceilingDb: -1, attackMs: 1, releaseMs: 100 },
       outputGainDb: 0,
     }),
@@ -1070,6 +1291,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Open"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 65 },
       eq: {
         on: true,
@@ -1120,6 +1351,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Bass"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 40 },
       eq: {
         on: true,
@@ -1158,7 +1399,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         makeupDb: 6,
       },
       stereo: { width: 1.1 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.6, releaseMs: 90 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.6, releaseMs: 90 },
     }),
   },
   {
@@ -1169,6 +1410,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Loud"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 70 },
       eq: {
         on: true,
@@ -1208,7 +1459,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
       },
       exciter: { on: true, mix: 5, freqHz: 6000 },
       stereo: { width: 1.2 },
-      limiter: { on: true, ceilingDb: -0.5, attackMs: 0.3, releaseMs: 60 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.3, releaseMs: 60 },
     }),
   },
   {
@@ -1219,6 +1470,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Purist"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 40 },
       eq: {
         on: true,
@@ -1256,7 +1517,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 900,
         makeupDb: 2,
       },
-      rider: { on: true, targetLufs: -24, maxRideDb: 5, gateDb: -60, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 5, gateDb: -60, speed: "slow" },
       stereo: { width: 1.02 },
       limiter: { on: true, ceilingDb: -1.5, attackMs: 3, releaseMs: 280 },
     }),
@@ -1269,6 +1530,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Medium"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 65 },
       eq: {
         on: true,
@@ -1319,6 +1590,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Silky"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -1356,7 +1637,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 700,
         makeupDb: 3,
       },
-      rider: { on: true, targetLufs: -25, maxRideDb: 5, gateDb: -58, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 5, gateDb: -58, speed: "slow" },
       stereo: { width: 1.05 },
       limiter: { on: true, ceilingDb: -1.5, attackMs: 2.5, releaseMs: 240 },
     }),
@@ -1369,6 +1650,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Warm"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -1415,10 +1706,20 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "orban-impact",
     name: "Orban · Impact",
     description:
-      "Optimod IMPACT character: the maximum-loudness factory preset — deep AGC threshold, dense medium-fast multiband and a hot −0.5 dB ceiling for formats that must win the dial. The 8600's IMPACT MX variant trades some of this heat for cleanliness.",
+      "Optimod IMPACT character: the maximum-loudness factory preset — deep AGC threshold, dense medium-fast multiband and a hot −1 dBTP ceiling for formats that must win the dial. The 8600's IMPACT MX variant trades some of this heat for cleanliness.",
     tags: ["Music", "Orban", "Loud"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -1456,10 +1757,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 170,
         makeupDb: 10,
       },
-      rider: { on: true, targetLufs: -16, maxRideDb: 8, gateDb: -50, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -50, speed: "fast" },
       exciter: { on: true, mix: 5, freqHz: 5500 },
       stereo: { width: 1.15 },
-      limiter: { on: true, ceilingDb: -0.5, attackMs: 0.4, releaseMs: 70 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.4, releaseMs: 70 },
     }),
   },
   {
@@ -1470,6 +1771,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Nostalgia"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 55 },
       eq: {
         on: true,
@@ -1520,6 +1831,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Bass"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -1569,6 +1890,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Smooth"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -1615,10 +1946,20 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "omnia-chr",
     name: "Omnia · CHR",
     description:
-      "Omnia ONE CHR extension lineage: competitive top-40 density — bright, forward and loud, with a fast levelling AGC, tight de-essing and a −0.8 dBTP ceiling that stays legal while sounding hot.",
+      "Omnia ONE CHR extension lineage: competitive top-40 density — bright, forward and loud, with a fast levelling AGC, tight de-essing and a −1 dBTP ceiling that stays legal while sounding hot.",
     tags: ["Music", "Omnia", "Loud"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 65 },
       eq: {
         on: true,
@@ -1656,10 +1997,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 190,
         makeupDb: 8,
       },
-      rider: { on: true, targetLufs: -17, maxRideDb: 8, gateDb: -52, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -52, speed: "fast" },
       exciter: { on: true, mix: 4, freqHz: 5500 },
       stereo: { width: 1.14 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.5, releaseMs: 80 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.5, releaseMs: 80 },
     }),
   },
   {
@@ -1670,6 +2011,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Club"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 40 },
       eq: {
         on: true,
@@ -1708,7 +2059,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         makeupDb: 7,
       },
       stereo: { width: 1.18 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.5, releaseMs: 85 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.5, releaseMs: 85 },
     }),
   },
   {
@@ -1719,6 +2070,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Light"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 65 },
       eq: {
         on: true,
@@ -1768,6 +2129,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Light"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -1818,6 +2189,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Soft"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -1868,6 +2249,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Acoustic"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 55 },
       eq: {
         on: true,
@@ -1905,7 +2296,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 650,
         makeupDb: 3,
       },
-      rider: { on: true, targetLufs: -24, maxRideDb: 5, gateDb: -58, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 5, gateDb: -58, speed: "slow" },
       stereo: { width: 1.05 },
       limiter: { on: true, ceilingDb: -1.5, attackMs: 3.2, releaseMs: 275 },
     }),
@@ -1918,6 +2309,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Mood"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -1955,7 +2356,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 900,
         makeupDb: 2,
       },
-      rider: { on: true, targetLufs: -25, maxRideDb: 5, gateDb: -60, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 5, gateDb: -60, speed: "slow" },
       stereo: { width: 1.1 },
       limiter: { on: true, ceilingDb: -1.5, attackMs: 4, releaseMs: 320 },
     }),
@@ -1968,6 +2369,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Bright"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 90 },
       eq: {
         on: true,
@@ -2005,10 +2416,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 200,
         makeupDb: 7,
       },
-      rider: { on: true, targetLufs: -18, maxRideDb: 8, gateDb: -52, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -52, speed: "fast" },
       exciter: { on: true, mix: 3, freqHz: 6500 },
       stereo: { width: 1.08 },
-      limiter: { on: true, ceilingDb: -0.7, attackMs: 0.7, releaseMs: 95 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.7, releaseMs: 95 },
     }),
   },
   {
@@ -2019,6 +2430,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Loud"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 70 },
       eq: {
         on: true,
@@ -2056,10 +2477,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 175,
         makeupDb: 8,
       },
-      rider: { on: true, targetLufs: -17, maxRideDb: 8, gateDb: -50, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -50, speed: "fast" },
       exciter: { on: true, mix: 4.5, freqHz: 6000 },
       stereo: { width: 1.15 },
-      limiter: { on: true, ceilingDb: -0.6, attackMs: 0.5, releaseMs: 72 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.5, releaseMs: 72 },
     }),
   },
   {
@@ -2070,6 +2491,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Orban", "Club"],
     family: "Orban",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 42 },
       eq: {
         on: true,
@@ -2107,19 +2538,29 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 200,
         makeupDb: 7,
       },
-      rider: { on: true, targetLufs: -18, maxRideDb: 8, gateDb: -52, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -52, speed: "fast" },
       stereo: { width: 1.16 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.5, releaseMs: 75 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.5, releaseMs: 75 },
     }),
   },
   {
     id: "omnia-hot-ac",
     name: "Omnia · Hot AC",
     description:
-      "Hot-AC format character: the bridge between AC and CHR — warmer than CHR, brighter and denser than AC, forward vocals and a competitive −19 LUFS ride for request-driven mainstream formats.",
+      "Hot-AC format character: the bridge between AC and CHR — warmer than CHR, brighter and denser than AC, forward vocals and a competitive −23 LUFS ride for request-driven mainstream formats.",
     tags: ["Music", "Omnia", "Mainstream"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -2157,9 +2598,9 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 280,
         makeupDb: 6,
       },
-      rider: { on: true, targetLufs: -19, maxRideDb: 7, gateDb: -54, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 7, gateDb: -54, speed: "fast" },
       stereo: { width: 1.1 },
-      limiter: { on: true, ceilingDb: -0.9, attackMs: 0.9, releaseMs: 115 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.9, releaseMs: 115 },
     }),
   },
   {
@@ -2170,6 +2611,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Retro"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 55 },
       eq: {
         on: true,
@@ -2209,7 +2660,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
       },
       exciter: { on: true, mix: 4, freqHz: 7000 },
       stereo: { width: 1.2 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.6, releaseMs: 92 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.6, releaseMs: 92 },
     }),
   },
   {
@@ -2220,6 +2671,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Retro"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -2258,7 +2719,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         makeupDb: 6,
       },
       stereo: { width: 1.08 },
-      limiter: { on: true, ceilingDb: -0.9, attackMs: 0.8, releaseMs: 105 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 105 },
     }),
   },
   {
@@ -2269,6 +2730,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Retro"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 55 },
       eq: {
         on: true,
@@ -2306,7 +2777,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 320,
         makeupDb: 5,
       },
-      rider: { on: true, targetLufs: -21, maxRideDb: 6, gateDb: -56, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 6, gateDb: -56, speed: "slow" },
       stereo: { width: 1.08 },
       limiter: { on: true, ceilingDb: -1, attackMs: 1.3, releaseMs: 145 },
     }),
@@ -2319,6 +2790,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Nostalgia"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -2369,6 +2850,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Warm"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 55 },
       eq: {
         on: true,
@@ -2406,7 +2897,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 340,
         makeupDb: 5,
       },
-      rider: { on: true, targetLufs: -22, maxRideDb: 6, gateDb: -56, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 6, gateDb: -56, speed: "slow" },
       stereo: { width: 1.06 },
       limiter: { on: true, ceilingDb: -1, attackMs: 1.5, releaseMs: 158 },
     }),
@@ -2415,10 +2906,20 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "omnia-rhythmic",
     name: "Omnia · Rhythmic",
     description:
-      "Rhythmic-CHR format character: the urban-crossover workhorse — deep 18 dB/oct-style bass weight, fast dense multiband, assertive de-essing and a hot −17 LUFS ride with wide imaging.",
+      "Rhythmic-CHR format character: the urban-crossover workhorse — deep 18 dB/oct-style bass weight, fast dense multiband, assertive de-essing and a hot −23 LUFS ride with wide imaging.",
     tags: ["Music", "Omnia", "Loud"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -2456,10 +2957,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 170,
         makeupDb: 9,
       },
-      rider: { on: true, targetLufs: -17, maxRideDb: 8, gateDb: -50, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -50, speed: "fast" },
       exciter: { on: true, mix: 4, freqHz: 5500 },
       stereo: { width: 1.15 },
-      limiter: { on: true, ceilingDb: -0.7, attackMs: 0.45, releaseMs: 78 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.45, releaseMs: 78 },
     }),
   },
   {
@@ -2470,6 +2971,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Heavy"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 65 },
       eq: {
         on: true,
@@ -2508,7 +3019,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         makeupDb: 8,
       },
       stereo: { width: 1.12 },
-      limiter: { on: true, ceilingDb: -0.7, attackMs: 0.55, releaseMs: 76 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.55, releaseMs: 76 },
     }),
   },
   {
@@ -2519,6 +3030,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Dense"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 70 },
       eq: {
         on: true,
@@ -2556,10 +3077,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 140,
         makeupDb: 10,
       },
-      rider: { on: true, targetLufs: -16, maxRideDb: 9, gateDb: -50, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 9, gateDb: -50, speed: "fast" },
       exciter: { on: true, mix: 5, freqHz: 6000 },
       stereo: { width: 1.18 },
-      limiter: { on: true, ceilingDb: -0.5, attackMs: 0.35, releaseMs: 65 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.35, releaseMs: 65 },
     }),
   },
   {
@@ -2570,6 +3091,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Open"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -2620,6 +3151,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Clear"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -2670,6 +3211,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Airy"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -2721,6 +3272,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Smooth"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -2771,6 +3332,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Warm"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -2821,6 +3392,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Forward"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -2871,6 +3452,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Punch"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 40 },
       eq: {
         on: true,
@@ -2911,7 +3502,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
       rider: { on: true, targetLufs: LUFS_TARGET, maxRideDb: 8, gateDb: -52, speed: "fast" },
       stereo: { width: 1.12 },
       exciter: { on: true, mix: 4, freqHz: 5500 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.8, releaseMs: 90 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 90 },
     }),
   },
   {
@@ -2922,6 +3513,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Polished"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -2962,7 +3563,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
       rider: { on: true, targetLufs: LUFS_TARGET, maxRideDb: 7, gateDb: -54, speed: "slow" },
       stereo: { width: 1.1 },
       exciter: { on: true, mix: 2.5, freqHz: 6000 },
-      limiter: { on: true, ceilingDb: -0.9, attackMs: 1, releaseMs: 120 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 1, releaseMs: 120 },
     }),
   },
   {
@@ -2973,6 +3574,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Dense"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -3010,10 +3621,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 250,
         makeupDb: 7,
       },
-      rider: { on: true, targetLufs: -20, maxRideDb: 10, gateDb: -50, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 10, gateDb: -50, speed: "fast" },
       stereo: { width: 1.12 },
       exciter: { on: true, mix: 3.5, freqHz: 6000 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.5, releaseMs: 70 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.5, releaseMs: 70 },
     }),
   },
   {
@@ -3024,6 +3635,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Loud"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -3061,10 +3682,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 200,
         makeupDb: 8,
       },
-      rider: { on: true, targetLufs: -19, maxRideDb: 10, gateDb: -49, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 10, gateDb: -49, speed: "fast" },
       stereo: { width: 1.15 },
       exciter: { on: true, mix: 4.5, freqHz: 6000 },
-      limiter: { on: true, ceilingDb: -0.5, attackMs: 0.4, releaseMs: 55 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.4, releaseMs: 55 },
     }),
   },
   {
@@ -3075,6 +3696,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["General", "Omnia", "Max"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 40 },
       eq: {
         on: true,
@@ -3112,10 +3743,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 180,
         makeupDb: 9,
       },
-      rider: { on: true, targetLufs: -18, maxRideDb: 11, gateDb: -48, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 11, gateDb: -48, speed: "fast" },
       stereo: { width: 1.18 },
       exciter: { on: true, mix: 5.5, freqHz: 6500 },
-      limiter: { on: true, ceilingDb: -0.5, attackMs: 0.35, releaseMs: 50 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.35, releaseMs: 50 },
     }),
   },
   {
@@ -3126,6 +3757,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Speech", "Omnia", "Voice"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
       hpf: { on: true, freqHz: 100 },
       phase: { mode: "auto", freqHz: 90 },
       gate: { on: true, thresholdDb: -50, holdMs: 700 },
@@ -3178,6 +3819,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Speech", "Omnia", "Fast"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
       hpf: { on: true, freqHz: 100 },
       phase: { mode: "auto", freqHz: 90 },
       gate: { on: true, thresholdDb: -46, holdMs: 1200 },
@@ -3230,6 +3881,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Rock"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -3267,10 +3928,10 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 240,
         makeupDb: 6,
       },
-      rider: { on: true, targetLufs: -21, maxRideDb: 8, gateDb: -52, speed: "fast" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -52, speed: "fast" },
       stereo: { width: 1.14 },
       exciter: { on: true, mix: 3.5, freqHz: 6000 },
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.6, releaseMs: 70 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.6, releaseMs: 70 },
     }),
   },
   {
@@ -3281,6 +3942,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Warm"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 60 },
       eq: {
         on: true,
@@ -3331,6 +4002,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "Omnia", "Mellow"],
     family: "Omnia",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -3368,7 +4049,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
         releaseMs: 650,
         makeupDb: 3,
       },
-      rider: { on: true, targetLufs: -24, maxRideDb: 5, gateDb: -58, speed: "slow" },
+      rider: { on: true, targetLufs: -23, maxRideDb: 5, gateDb: -58, speed: "slow" },
       stereo: { width: 1.05 },
       limiter: { on: true, ceilingDb: -1.5, attackMs: 2, releaseMs: 220 },
     }),
@@ -3381,6 +4062,17 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["FM", "OFCOM", "R128"],
     family: "OFCOM",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
+      // pinned: EBU R128 is what the −23 LUFS ride and the composite headroom assume
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       hpf: { on: true, freqHz: 50 },
       eq: {
         on: true,
@@ -3452,6 +4144,17 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Speech", "OFCOM", "Talk"],
     family: "OFCOM",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
+      // pinned: EBU R128 is what the −23 LUFS ride and the composite headroom assume
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       hpf: { on: true, freqHz: 100 },
       phase: { mode: "auto", freqHz: 90 },
       gate: { on: true, thresholdDb: -50, holdMs: 700 },
@@ -3525,6 +4228,17 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "OFCOM", "Loud"],
     family: "OFCOM",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
+      // pinned: EBU R128 is what the −23 LUFS ride and the composite headroom assume
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       hpf: { on: true, freqHz: 45 },
       eq: {
         on: true,
@@ -3597,6 +4311,17 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Music", "OFCOM", "Purist"],
     family: "OFCOM",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
+      // pinned: EBU R128 is what the −23 LUFS ride and the composite headroom assume
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       hpf: { on: true, freqHz: 40 },
       eq: {
         on: true,
@@ -3667,6 +4392,17 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["Speech", "OFCOM", "Sports"],
     family: "OFCOM",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
+      // pinned: EBU R128 is what the −23 LUFS ride and the composite headroom assume
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       hpf: { on: true, freqHz: 100 },
       phase: { mode: "auto", freqHz: 90 },
       gate: { on: true, thresholdDb: -46, holdMs: 1200 },
@@ -3743,6 +4479,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Restoration", "Archive"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       advanced: {
         restoration: {
           nr: { on: true, mode: "medium", attenuationDb: 12 },
@@ -3761,6 +4507,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Dense", "Punch"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       advanced: {
         leveling: {
           crest: { on: true, targetDb: 10 },
@@ -3780,6 +4536,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Stereo", "Open"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       advanced: {
         spatial: {
           diffusion: { on: true, width: 45, decorrelation: 45 },
@@ -3802,12 +4568,21 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "fm-transmission-grade",
     name: "FM-Transmission-Grade",
     description:
-      "Composite protection for an analogue FM path: MPX processing with Stokkemask, 50 µs pre-emphasis correction, −18 LUFS practice and a −1 dBTP ceiling.",
+      "Composite protection for an analogue FM path: MPX processing with Stokkemask, 50 µs pre-emphasis correction, −23 LUFS practice and a −1 dBTP ceiling.",
     tags: ["v3.1", "FM", "Transmission"],
     family: "Signalpath v3.1",
     params: merge({
-      loudness: { standard: "custom", customLufs: -18, customTpDb: -1 },
-      rider: { on: true, targetLufs: -18, maxRideDb: 8, gateDb: -48, speed: "fast" },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -48, speed: "fast" },
       limiter: { on: true, ceilingDb: -1, attackMs: 1, releaseMs: 90 },
       advanced: {
         limiter: {
@@ -3821,12 +4596,21 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "web-loud-compliant",
     name: "Web-Loud-Compliant",
     description:
-      "Streaming delivery: −14 LUFS / −0.5 dBTP, a 6 LU range target, Opus codec pre-shaping and the 8× true-peak hold.",
-    tags: ["v3.1", "Streaming", "−14 LUFS"],
+      "Streaming delivery: −23 LUFS / −1 dBTP, a 6 LU range target, Opus codec pre-shaping and the 8× true-peak hold.",
+    tags: ["v3.1", "Streaming", "−23 LUFS"],
     family: "Signalpath v3.1",
     params: merge({
-      loudness: { standard: "spotify", customLufs: -14, customTpDb: -0.5 },
-      limiter: { on: true, ceilingDb: -0.5, attackMs: 1, releaseMs: 80 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 1, releaseMs: 80 },
       advanced: {
         compliance: {
           lra: { on: true, targetLu: 6 },
@@ -3844,6 +4628,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "HiFi", "Open"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       advanced: {
         restoration: { drr: { on: true, expansion: 80, crestTargetDb: 12 } },
         leveling: { crest: { on: true, targetDb: 12, response: "slow" } },
@@ -3861,12 +4655,21 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "clean-voice-broadcast",
     name: "Clean-Voice-Broadcast",
     description:
-      "Speech-first airchain: DC/subsonic cleanup, dual-band de-essing, gentle harshness control and −18 LUFS practice.",
+      "Speech-first airchain: DC/subsonic cleanup, dual-band de-essing, gentle harshness control and −23 LUFS practice.",
     tags: ["v3.1", "Speech", "Clean"],
     family: "Signalpath v3.1",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
       hpf: { on: true, freqHz: 90 },
-      loudness: { standard: "custom", customLufs: -18, customTpDb: -1 },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 70 },
       advanced: {
         restoration: { dc: { on: true, hpfHz: 30 } },
@@ -3879,12 +4682,21 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "podcast-voice-plus",
     name: "Podcast-Voice-Plus",
     description:
-      "Podcast delivery at −16 LUFS with a lookahead gate, low-mid mud control, profile levelling and a −1 dBTP ceiling.",
-    tags: ["v3.1", "Podcast", "−16 LUFS"],
+      "Podcast delivery at −23 LUFS with a lookahead gate, low-mid mud control, profile levelling and a −1 dBTP ceiling.",
+    tags: ["v3.1", "Podcast", "−23 LUFS"],
     family: "Signalpath v3.1",
     params: merge({
-      loudness: { standard: "apple", customLufs: -16, customTpDb: -1 },
-      rider: { on: true, targetLufs: -16, maxRideDb: 8, gateDb: -50, speed: "fast" },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -50, speed: "fast" },
       limiter: { on: true, ceilingDb: -1, attackMs: 1, releaseMs: 80 },
       advanced: {
         leveling: {
@@ -3903,6 +4715,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Jazz", "Dynamic"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
       density: 3,
       limiter: { on: true, ceilingDb: -1, attackMs: 2, releaseMs: 220 },
       advanced: {
@@ -3915,12 +4737,22 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "rock-dense-competitive",
     name: "Rock-Dense-Competitive",
     description:
-      "Competitive rock density: a 8 dB crest target, variable-Q guitar bite, harmonic clipping and a −0.8 dBTP ceiling.",
+      "Competitive rock density: a 8 dB crest target, variable-Q guitar bite, harmonic clipping and a −1 dBTP ceiling.",
     tags: ["v3.1", "Rock", "Dense"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       density: 8,
-      limiter: { on: true, ceilingDb: -0.8, attackMs: 0.8, releaseMs: 60 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 60 },
       advanced: {
         leveling: { crest: { on: true, targetDb: 8, response: "fast" } },
         eq: { variableQ: { on: true, band: 7, q: 1.4, gainDb: 1.5 } },
@@ -3932,11 +4764,20 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "club-dance-bass-forward",
     name: "Club-Dance-Bass-Forward",
     description:
-      "Club master: low-end perceptual alignment, bass spatial locking, tight limiting and −14 LUFS / −0.5 dBTP.",
+      "Club master: low-end perceptual alignment, bass spatial locking, tight limiting and −23 LUFS / −1 dBTP.",
     tags: ["v3.1", "Dance", "Bass"],
     family: "Signalpath v3.1",
     params: merge({
-      loudness: { standard: "spotify", customLufs: -14, customTpDb: -0.5 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       eq: {
         on: true,
         bands: [
@@ -3948,7 +4789,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
           { freq: 12000, gainDb: 1, q: 0.7, type: "highshelf" },
         ],
       },
-      limiter: { on: true, ceilingDb: -0.5, attackMs: 0.6, releaseMs: 60 },
+      limiter: { on: true, ceilingDb: -1, attackMs: 0.6, releaseMs: 60 },
       advanced: {
         spatial: { bassAlign: { on: true, lockHz: 100 } },
         psycho: { lowAlign: { on: true, bassBodyHz: 80, kickAnchorHz: 70 } },
@@ -3959,11 +4800,20 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "nightmode-consistent-soft",
     name: "Nightmode-Consistent-Soft",
     description:
-      "Night-time consistency: soft limiting, a 4 LU range target, deep-silence handling and −18 LUFS.",
+      "Night-time consistency: soft limiting, a 4 LU range target, deep-silence handling and −23 LUFS.",
     tags: ["v3.1", "Night", "Soft"],
     family: "Signalpath v3.1",
     params: merge({
-      loudness: { standard: "custom", customLufs: -18, customTpDb: -2 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8500,
+        thresholdDb: -22,
+        maxCutDb: 3,
+        attackMs: 1,
+        releaseMs: 80,
+      },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       limiter: { on: true, ceilingDb: -2, attackMs: 2, releaseMs: 200 },
       advanced: {
         leveling: { silence: { on: true, freezeGain: true } },
@@ -3980,6 +4830,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Warm", "Wide"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       limiter: { on: true, ceilingDb: -1, attackMs: 1, releaseMs: 120 },
       advanced: {
         restoration: {
@@ -4009,6 +4869,16 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Punch", "Dense"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -29,
+        maxCutDb: 8,
+        attackMs: 0.5,
+        releaseMs: 55,
+      },
       density: 7,
       limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 70 },
       advanced: {
@@ -4024,12 +4894,21 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "clean-voice",
     name: "Clean-Voice",
     description:
-      "Speech clarity: 100 Hz HPF, separate 2–5 kHz presence lift, a 300 Hz mud gate, band de-essing and gentle harshness control at −16 LUFS.",
+      "Speech clarity: 100 Hz HPF, separate 2–5 kHz presence lift, a 300 Hz mud gate, band de-essing and gentle harshness control at −23 LUFS.",
     tags: ["v3.1", "Voice", "Clean"],
     family: "Signalpath v3.1",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 6500,
+        thresholdDb: -30,
+        maxCutDb: 9,
+        attackMs: 0.3,
+        releaseMs: 45,
+      },
       hpf: { on: true, freqHz: 100 },
-      loudness: { standard: "apple", customLufs: -16, customTpDb: -1 },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 80 },
       advanced: {
         eq: {
@@ -4052,13 +4931,22 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "broadcast-glue",
     name: "Broadcast-Glue",
     description:
-      "24/7 house chain: profile levelling, gate, a 6 LU range target, 16× true-peak pre-guard at −0.5 dBTP and −18 LUFS.",
+      "24/7 house chain: profile levelling, gate, a 6 LU range target, 16× true-peak pre-guard at −0.5 dBTP and −23 LUFS.",
     tags: ["v3.1", "Broadcast", "Glue"],
     family: "Signalpath v3.1",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       density: 6,
-      loudness: { standard: "custom", customLufs: -18, customTpDb: -1 },
-      rider: { on: true, targetLufs: -18, maxRideDb: 8, gateDb: -50, speed: "slow" },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      rider: { on: true, targetLufs: -23, maxRideDb: 8, gateDb: -50, speed: "slow" },
       limiter: { on: true, ceilingDb: -1, attackMs: 1, releaseMs: 100 },
       advanced: {
         leveling: {
@@ -4076,12 +4964,21 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     id: "mobile-stream",
     name: "Mobile-Stream",
     description:
-      "HE-AAC/mobile delivery: 15 kHz codec pre-shaping, presence lift with de-essing, 90 Hz HPF and −16 LUFS at a −1 dBTP ceiling.",
+      "HE-AAC/mobile delivery: 15 kHz codec pre-shaping, presence lift with de-essing, 90 Hz HPF and −23 LUFS at a −1 dBTP ceiling.",
     tags: ["v3.1", "Mobile", "HE-AAC"],
     family: "Signalpath v3.1",
     params: merge({
+      // house de-essing for this programme class (network standard)
+      deess: {
+        on: true,
+        freqHz: 8000,
+        thresholdDb: -26,
+        maxCutDb: 6,
+        attackMs: 0.5,
+        releaseMs: 60,
+      },
       hpf: { on: true, freqHz: 90 },
-      loudness: { standard: "apple", customLufs: -16, customTpDb: -1 },
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       limiter: { on: true, ceilingDb: -1, attackMs: 0.8, releaseMs: 80 },
       advanced: {
         limiter: {
@@ -4109,6 +5006,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Reference", "Flat"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       eq: { on: false },
       deq: { on: false },
       agc: { on: false },
@@ -4119,7 +5017,6 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
       hpf: { on: false },
       phase: { on: false },
       exciter: { on: false },
-      outputGainDb: 0,
       monitorDb: 0,
     }),
   },
@@ -4131,11 +5028,18 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Reference", "Mastering"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
+      deess: { on: false },
       agc: { on: false },
       multiband: { on: false },
       limiter: { on: false },
       rider: { on: false },
-      outputGainDb: 0,
+      // The high-pass stays out too: it is a mastering stage, and a Web Audio
+      // high-pass has a +2 dB passband bump either side of its corner, which
+      // on programme is worth about two LU — a reference with it in circuit is
+      // not a reference. The EQ is left in (flat), so a band moved by the
+      // operator is audible against this path.
+      hpf: { on: false },
     }),
   },
   {
@@ -4146,6 +5050,7 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
     tags: ["v3.1", "Reference", "Bypass"],
     family: "Signalpath v3.1",
     params: merge({
+      loudness: { standard: "ebu", customLufs: -23, customTpDb: -1 },
       eq: { on: false },
       deq: { on: false },
       agc: { on: false },
@@ -4155,7 +5060,6 @@ export const BUILTIN_PRESETS: BuiltinPreset[] = [
       rider: { on: false },
       hpf: { on: false },
       phase: { on: false },
-      outputGainDb: 0,
       monitorDb: 0,
     }),
   },
@@ -4264,6 +5168,119 @@ function stageResponseDb(
  * Display-only: dynamic-EQ and compression stages are level-dependent and
  * deliberately not drawn.
  */
+/**
+ * Delivery calibration — measured, not guessed.
+ *
+ * Every built-in was rendered offline through the real chain (10 s programme
+ * normalised to −23 LUFS, Web/HD delivery bus, BS.1770-4 gating, 4× true
+ * peak) and its AGC makeup driven closed-loop until the delivery bus read
+ * −23 LUFS with true peak under −1 dBTP. These are the resulting makeups.
+ *
+ * The AGC is the preset's static gain stage, so trimming it changes delivered
+ * level without touching ratio, threshold or time constants — the compression
+ * character each preset was tuned for is unchanged.
+ *
+ * The three reference presets are absent from this table because their AGC is
+ * bypassed and the makeup gain sits inside the AGC's wet path: six decibels of
+ * makeup moved their delivered level by 0.01 LU. They need no trim either —
+ * with every stage bypassed the chain is a wire, and a wire cannot be three
+ * decibels hot. Measured through the same harness as everything above
+ * (scripts/calibrate-presets.ts), the programme goes in at −23.00 LUFS and
+ * comes out at −22.89; the earlier −3.16 dB delivery trims were compensating an
+ * error in the harness that produced the table (its source was normalised per
+ * channel and its output measured as a channel sum), not a gain in the chain,
+ * so they were removed rather than retuned. `reference-mastering-off` also had
+ * its high-pass taken out of circuit: a Web Audio high-pass has a +2 dB
+ * passband bump around its corner, which is about two LU on programme and made
+ * a nominally unprocessed path read hot on its own.
+ *
+ * Reproduce with the harness: bundle it, load it into a page with Web Audio and
+ * call `SignalpathCalibration.report()` / `.transparency()`;
+ * `SignalpathCalibration.calibrate(i)` re-derives one of these entries.
+ */
+const CALIBRATED_MAKEUP_DB: Record<string, number> = {
+  "omnia-general": -22.82,
+  "orban-news-talk": -25.92,
+  "orban-sports": -27.37,
+  "orban-jazz": -16.84,
+  "orban-rock-dense": -27.79,
+  "orban-urban-heavy": -27.66,
+  "omnia-vox": -22.66,
+  "orban-rock-open": -21.60,
+  "omnia-big-bottom": -23.65,
+  "omnia-tokyo": -28.61,
+  "omnia-classical": -14.00,
+  "orban-rock-medium": -24.54,
+  "orban-smooth-jazz": -16.49,
+  "orban-country": -22.26,
+  "orban-impact": -27.92,
+  "orban-gold": -19.53,
+  "orban-urban-light": -25.36,
+  "omnia-ac": -21.12,
+  "omnia-chr": -26.28,
+  "omnia-dance": -25.27,
+  "orban-rock-light": -20.95,
+  "orban-country-light": -18.22,
+  "orban-rock-soft": -17.53,
+  "orban-folk-traditional": -16.95,
+  "orban-instrumental": -14.37,
+  "orban-crisp": -25.27,
+  "orban-edge": -27.50,
+  "orban-dance-energy": -26.46,
+  "omnia-hot-ac": -23.34,
+  "omnia-80s": -25.05,
+  "omnia-90s": -23.60,
+  "omnia-classic-hits": -22.32,
+  "omnia-oldies": -18.21,
+  "omnia-christian": -20.97,
+  "omnia-rhythmic": -26.78,
+  "omnia-metal": -26.62,
+  "omnia-new-york": -28.77,
+  "omnia-natural": -14.61,
+  "omnia-bright": -14.71,
+  "omnia-clear": -16.18,
+  "omnia-smooth": -18.59,
+  "omnia-full": -20.99,
+  "omnia-forward": -22.55,
+  "omnia-slam": -24.47,
+  "omnia-punchy": -21.86,
+  "omnia-dense": -26.78,
+  "omnia-hot": -27.75,
+  "omnia-bold": -28.70,
+  "omnia-talk": -24.29,
+  "omnia-sports": -23.53,
+  "omnia-rock": -25.30,
+  "omnia-country": -21.98,
+  "omnia-jazz": -15.55,
+  "ofcom-fm-reference": -21.26,
+  "ofcom-fm-speech": -25.74,
+  "ofcom-fm-chr": -28.08,
+  "ofcom-fm-classical": -15.04,
+  "ofcom-fm-sports": -24.97,
+  "nr-restored": -22.84,
+  "tight-punchy": -22.82,
+  "wide-natural": -22.82,
+  "fm-transmission-grade": -22.88,
+  "web-loud-compliant": -22.83,
+  "music-hifi-open": -22.82,
+  "clean-voice-broadcast": -23.34,
+  "podcast-voice-plus": -23.07,
+  "jazz-open-dynamic": -21.85,
+  "rock-dense-competitive": -24.11,
+  "club-dance-bass-forward": -23.35,
+  "nightmode-consistent-soft": -13.39,
+  "warm-open": -23.23,
+  "punchy-compact": -23.70,
+  "clean-voice": -23.33,
+  "broadcast-glue": -23.34,
+  "mobile-stream": -23.33,
+};
+
+for (const preset of BUILTIN_PRESETS) {
+  const makeup = CALIBRATED_MAKEUP_DB[preset.id];
+  if (makeup !== undefined) preset.params.agc.makeupDb = makeup;
+}
+
 export function chainResponseDb(
   p: Pick<ProcessorParams, "eq" | "hpf">,
   f: number,
@@ -4343,6 +5360,75 @@ function mergeDeep<T>(base: T, patch: unknown): T {
   }
   if (isNum(base)) return (isNum(patch) ? patch : base) as T;
   return (typeof patch === typeof base && patch !== undefined ? patch : base) as T;
+}
+
+/**
+ * Carry the session's transmission and audition state across a preset load.
+ *
+ * A preset describes tone, not what the station is doing: the on-air delay is
+ * a live transmission state (a daypart switch must never take the profanity
+ * delay off air), and the monitor patch point belongs to the operator's ears
+ * (loading a preset must never change what they are hearing). Both live in
+ * `ProcessorParams`, so every path that applies a preset runs through here.
+ */
+export function withSessionState(
+  next: ProcessorParams,
+  current: ProcessorParams,
+): ProcessorParams {
+  return {
+    ...next,
+    delay: current.delay,
+    // Input timing belongs to the installation: how the mics are spaced and
+    // how the playout feed is wired, not to the format being aired.
+    align: current.align,
+    monitor: {
+      ...next.monitor,
+      source: current.monitor.source,
+      // Room calibration belongs to the room, not to the format being aired.
+      calibration: current.monitor.calibration
+        ? { ...current.monitor.calibration }
+        : next.monitor.calibration,
+    },
+  };
+}
+
+/**
+ * What a preset may store. The monitor patch point is neutralised rather than
+ * saved: a preset that carried "stream" would silently re-route an operator
+ * who later loads it on another machine. `withSessionState` already refuses to
+ * read it back; this keeps the stored file honest as well.
+ */
+export function presetSafeParams(p: ProcessorParams): ProcessorParams {
+  return {
+    ...p,
+    align: { on: false, delayMs: 0 },
+    monitor: {
+      ...p.monitor,
+      source: "program",
+      calibration: { ...DEFAULT_MONITOR_CALIBRATION },
+    },
+  };
+}
+
+/**
+ * Speaker calibration for a params object, clamped. Saves made before the
+ * speaker controller existed have no `calibration` block and read as flat and
+ * unprotected — exactly the old behaviour.
+ */
+export function monitorCalibration(
+  p: { monitor?: { calibration?: MonitorCalibration } } | null | undefined,
+): MonitorCalibration {
+  const c = p?.monitor?.calibration;
+  const band = (v: unknown): number =>
+    Number.isFinite(v) ? Math.max(-12, Math.min(12, v as number)) : 0;
+  return {
+    on: c?.on === true,
+    lowDb: band(c?.lowDb),
+    midDb: band(c?.midDb),
+    highDb: band(c?.highDb),
+    loudness: c?.loudness === true,
+    protect: c?.protect === true,
+  };
 }
 
 /**

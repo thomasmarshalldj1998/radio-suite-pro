@@ -15,7 +15,7 @@ import {
   LoudnessMeter,
   StereoLevelMeter,
 } from "@/components/console/Meters";
-import { getEngine, type MeterSnapshot } from "@/lib/audio/engine";
+import { getEngine, signalModeLabel, type MeterSnapshot } from "@/lib/audio/engine";
 import { getFailover } from "@/lib/audio/failover";
 import { getLink } from "@/lib/audio/mpxlink-runtime";
 import { getOutputs, isConfigured } from "@/lib/audio/outputs";
@@ -312,7 +312,7 @@ export function CompactView({
       : engine.sourceKind === "file"
         ? (engine.fileName || "File")
         : engine.generatorOn
-          ? (engine.signalMode === "tone" ? "1 kHz tone" : "Pink noise")
+          ? signalModeLabel(engine.signalMode)
           : "Signal generator";
   const srcLive = powered && (snap ? Math.max(snap.inPeakL, snap.inPeakR) : -70) > -60;
   const cfgSlots = outs.slots

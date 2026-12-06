@@ -243,9 +243,15 @@ console.log("\n5 · v3.1 factory presets");
   check(wide?.params.advanced.spatial.msEq.on === true, "Wide-Natural enables the M/S EQ");
   const fm = BUILTIN_PRESETS.find((p) => p.name === "FM-Transmission-Grade");
   check(fm?.params.advanced.limiter.mpx.on === true, "FM-Transmission-Grade engages MPX processing");
-  check(fm?.params.loudness.customLufs === -18, "FM-Transmission-Grade targets −18 LUFS");
+  check(
+    fm?.params.loudness.standard === "ebu" && fm?.params.loudness.customLufs === -23,
+    "FM-Transmission-Grade rides the EBU R128 house standard",
+  );
   const web = BUILTIN_PRESETS.find((p) => p.name === "Web-Loud-Compliant");
-  check(web?.params.loudness.standard === "spotify", "Web-Loud-Compliant uses the streaming standard");
+  check(
+    web?.params.loudness.standard === "ebu" && web?.params.loudness.customLufs === -23,
+    "Web-Loud-Compliant rides the EBU R128 house standard",
+  );
   check(web?.params.advanced.limiter.codec.target === "opus", "Web-Loud-Compliant pre-shapes for Opus");
   const hifi = BUILTIN_PRESETS.find((p) => p.name === "Music-HiFi-Open");
   check(hifi?.params.advanced.restoration.drr.expansion === 80, "Music-HiFi-Open recovers dynamic range");

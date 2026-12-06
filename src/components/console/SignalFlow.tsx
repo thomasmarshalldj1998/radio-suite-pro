@@ -1,4 +1,4 @@
-import { getEngine, type MeterSnapshot } from "@/lib/audio/engine";
+import { getEngine, signalModeLabel, type MeterSnapshot } from "@/lib/audio/engine";
 import { getFm, subscribeFm, type FmSnapshot } from "@/lib/audio/fm";
 import { formatDb, type ProcessorParams } from "@/lib/audio/params";
 import { getRuntime, subscribeRuntime } from "@/lib/audio/runtime";
@@ -71,9 +71,7 @@ export function SignalFlow({
       : engine.sourceKind === "file"
         ? engine.fileName || "File"
         : engine.generatorOn
-          ? engine.signalMode === "tone"
-            ? "1 kHz tone"
-            : "Pink noise"
+          ? signalModeLabel(engine.signalMode)
           : "Signal gen off";
   const inActive = powered && Math.max(s.inPeakL, s.inPeakR) > -60;
   const outActive = powered && Math.max(s.outPeakL, s.outPeakR) > -60;
